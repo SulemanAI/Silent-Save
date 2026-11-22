@@ -7,6 +7,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../call_recorder/models/call_recording.dart';
 import '../call_recorder/repositories/call_recording_repository.dart';
 import '../services/database_helper.dart';
+import 'keyword_alerts_screen.dart';
+import 'stats_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -32,6 +34,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
   // Call Recorder settings
   CallAudioSource _callAudioSource = CallAudioSource.mic;
   bool _callAutoRecordEnabled = true;
+  bool _callAutoDelete15Days = true;
   bool _callA11yEnabled = false;
 
   @override
@@ -58,6 +61,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
   Future<void> _loadSettings() async {
     final prefs = await SharedPreferences.getInstance();
     final a11y = await CallRecordingRepository.instance.isAccessibilityServiceEnabled();
+    final autoDelete15 = await CallRecordingRepository.instance.getAutoDeleteEnabled();
     if (!mounted) return;
     setState(() {
       _useFrontCamera = prefs.getBool('capture_use_front_camera') ?? false;
@@ -69,6 +73,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
       );
       _callAutoRecordEnabled =
           prefs.getBool(CallRecordingRepository.prefKeyAutoRecordEnabled) ?? true;
+      _callAutoDelete15Days = autoDelete15;
       _callA11yEnabled = a11y;
     });
   }
@@ -86,6 +91,10 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
     await prefs.setBool(
       CallRecordingRepository.prefKeyAutoRecordEnabled,
       _callAutoRecordEnabled,
+    );
+    await prefs.setBool(
+      CallRecordingRepository.prefKeyAutoDelete15Days,
+      _callAutoDelete15Days,
     );
   }
 
@@ -167,6 +176,18 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
         title: const Text('Settings'),
         elevation: 0,
         backgroundColor: Colors.deepPurple.shade800,
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.bar_chart_rounded, color: Colors.tealAccent),
+            tooltip: 'Stats Dashboard',
+            onPressed: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (context) => const StatsScreen()),
+              );
+            },
+          ),
+        ],
       ),
       body: Container(
         decoration: BoxDecoration(
@@ -181,6 +202,40 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
             : ListView(
                 padding: const EdgeInsets.all(16),
                 children: [
+                  // ── Analytics / Stats Dashboard ──────────────────────
+                  InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (context) => const StatsScreen()),
+                      );
+                    },
+                    child: _buildSettingsTile(
+                      icon: Icons.bar_chart_rounded,
+                      title: 'Stats Dashboard',
+                      subtitle: 'Messages per day, peak hours & top contacts',
+                      trailing: const Icon(Icons.chevron_right, color: Colors.tealAccent),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (context) => const KeywordAlertsScreen()),
+                      );
+                    },
+                    child: _buildSettingsTile(
+                      icon: Icons.notifications_active_outlined,
+                      title: 'Keyword & Contact Alerts',
+                      subtitle: 'Notify when watched words or contacts appear',
+                      trailing: const Icon(Icons.chevron_right, color: Colors.amberAccent),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+
                   // ── Capture Settings ─────────────────────────────────
                   const Text(
                     'Capture Settings',
@@ -296,6 +351,25 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
                       onChanged: (value) {
                         setState(() => _callAutoRecordEnabled = value);
                         _saveSettings();
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  _buildSettingsTile(
+                    icon: Icons.auto_delete_outlined,
+                    title: 'Auto-Delete After 15 Days',
+                    subtitle: 'Automatically remove call recordings older than 15 days',
+                    trailing: Switch(
+                      value: _callAutoDelete15Days,
+                      activeThumbColor: Colors.tealAccent,
+                      onChanged: (value) async {
+                        setState(() => _callAutoDelete15Days = value);
+                        await CallRecordingRepository.instance.setAutoDeleteEnabled(value);
+                        if (value) {
+                          final purged = await CallRecordingRepository.instance
+                              .purgeExpiredRecordings();
+                          if (purged > 0) _calculateStorage();
+                        }
                       },
                     ),
                   ),

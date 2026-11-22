@@ -3,6 +3,8 @@ import 'package:flutter/widgets.dart';
 import 'dart:io';
 import 'database_helper.dart';
 import 'encryption_service.dart';
+import 'keyword_alert_service.dart';
+import '../call_recorder/repositories/call_recording_repository.dart';
 import '../models/message_model.dart';
 import '../utils/text_sanitizer.dart';
 import '../utils/timestamp_matcher.dart';
@@ -278,16 +280,34 @@ class NotificationService with WidgetsBindingObserver {
           }
           
           if (method == 'onNotificationReceived') {
+            unawaited(
+              KeywordAlertService.instance.evaluateMessage(
+                sender: title,
+                senderName: senderName,
+                message: text,
+                app: packageName ?? '',
+                timestampMs: timestamp,
+                triggerNativeNotification: result['keywordAlertNotified'] != true,
+              ),
+            );
+
             final rawMsgId = result['messageId'];
             final int? nativeMsgId = rawMsgId is int
                 ? rawMsgId
                 : (rawMsgId is num ? rawMsgId.toInt() : null);
 
             // If Kotlin's NativeDatabaseHelper already inserted this exact message into SQLite
-            // (messageId > 0) and Flutter encryption is disabled, do NOT re-insert it from the JSON
-            // queue (which could duplicate the row if text sanitization differs). Just trigger UI refresh!
+            // (messageId > 0), encrypt it in-place when needed instead of inserting a second row.
             final isEncrypted = await EncryptionService.instance.isEncryptionEnabled();
-            if (nativeMsgId != null && nativeMsgId > 0 && !isEncrypted) {
+            if (nativeMsgId != null && nativeMsgId > 0) {
+              if (isEncrypted) {
+                await DatabaseHelper.instance.encryptNativeMessageInPlace(
+                  nativeMsgId,
+                  text,
+                  mediaPath: validMediaPath,
+                  avatarPath: validAvatarPath,
+                );
+              }
               _processedNotificationIds.add(notificationId);
               while (_processedNotificationIds.length > _maxProcessedIds) {
                 _processedNotificationIds.remove(_processedNotificationIds.first);
@@ -740,6 +760,10 @@ class NotificationService with WidgetsBindingObserver {
       final orphanCount = await DatabaseHelper.instance.cleanOrphanedUnmatchedAttachments();
       if (orphanCount > 0) {
         debugPrint('[NotificationService] TTL: removed $orphanCount orphaned media_attachments');
+      }
+      final purgedCalls = await CallRecordingRepository.instance.purgeExpiredRecordings();
+      if (purgedCalls > 0) {
+        debugPrint('[NotificationService] Auto-deleted $purgedCalls call recordings older than 15 days');
       }
     } catch (e) {
       debugPrint('[NotificationService] Cleanup error: $e');

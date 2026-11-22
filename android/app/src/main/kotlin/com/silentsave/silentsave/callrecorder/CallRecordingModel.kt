@@ -91,7 +91,10 @@ data class CallRecordingEntity(
     val sizeBytes: Long,
     val createdAtMs: Long,
     val isPartial: Boolean = false,
-    val backupSynced: Boolean = false
+    val backupSynced: Boolean = false,
+    val note: String? = null,
+    val isTrashed: Boolean = false,
+    val trashedAtMs: Long? = null
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "id" to id,
@@ -106,7 +109,10 @@ data class CallRecordingEntity(
         "sizeBytes" to sizeBytes,
         "createdAtMs" to createdAtMs,
         "isPartial" to isPartial,
-        "backupSynced" to backupSynced
+        "backupSynced" to backupSynced,
+        "note" to note,
+        "isTrashed" to isTrashed,
+        "trashedAtMs" to trashedAtMs
     )
 }
 

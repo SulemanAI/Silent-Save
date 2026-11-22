@@ -709,6 +709,110 @@ class NotificationListener : NotificationListenerService() {
     }
 
     private var lastAutoCaptureTime = 0L
+    private val recentKeywordAlertKeys = LinkedHashSet<String>()
+
+    /**
+     * Checks incoming messages against Flutter-configured keyword/contact alert rules
+     * in `FlutterSharedPreferences`, triggers an OS notification on match, and appends
+     * the hit to `flutter.keyword_alert_hits_v1`.
+     */
+    private fun checkAndFireKeywordAlerts(
+        sender: String,
+        senderName: String,
+        message: String,
+        app: String,
+        timestampMs: Long
+    ): Boolean {
+        try {
+            val prefs = applicationContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            if (!prefs.getBoolean("flutter.keyword_alerts_enabled", true)) return false
+
+            val rawRules = prefs.getString("flutter.keyword_alert_rules_v1", null) ?: return false
+            if (rawRules.isBlank()) return false
+            val rulesArray = JSONArray(rawRules)
+            if (rulesArray.length() == 0) return false
+
+            val lowerSender = sender.lowercase()
+            val lowerSenderName = senderName.lowercase()
+            val lowerMessage = message.lowercase()
+            val lowerApp = app.lowercase()
+
+            val hitsArray = try {
+                val existingHitsRaw = prefs.getString("flutter.keyword_alert_hits_v1", null)
+                if (existingHitsRaw.isNullOrBlank()) JSONArray() else JSONArray(existingHitsRaw)
+            } catch (_: Exception) {
+                JSONArray()
+            }
+
+            var notifiedAny = false
+            for (i in 0 until rulesArray.length()) {
+                val ruleObj = rulesArray.optJSONObject(i) ?: continue
+                if (!ruleObj.optBoolean("enabled", true)) continue
+                val pattern = ruleObj.optString("pattern", "").trim()
+                if (pattern.isEmpty()) continue
+
+                val appFilter = ruleObj.optString("appFilter", "all")
+                if (appFilter == "whatsapp" && !lowerApp.contains("whatsapp")) continue
+                if (appFilter == "instagram" && !lowerApp.contains("instagram")) continue
+
+                val query = pattern.lowercase()
+                val matchType = ruleObj.optString("matchType", "both")
+                val matchesKeyword = lowerMessage.contains(query)
+                val matchesContact = lowerSender.contains(query) || lowerSenderName.contains(query)
+                val isMatch = when (matchType) {
+                    "keyword" -> matchesKeyword
+                    "contact" -> matchesContact
+                    else -> matchesKeyword || matchesContact
+                }
+                if (!isMatch) continue
+
+                val ruleId = ruleObj.optString("id", pattern)
+                val dedupKey = "$ruleId|$sender|$message|$timestampMs"
+                synchronized(recentKeywordAlertKeys) {
+                    if (!recentKeywordAlertKeys.add(dedupKey)) return@synchronized null
+                    while (recentKeywordAlertKeys.size > 300) {
+                        val it = recentKeywordAlertKeys.iterator()
+                        if (it.hasNext()) { it.next(); it.remove() }
+                    }
+                    true
+                } ?: continue
+
+                MainActivity.showKeywordAlertNotification(
+                    context = applicationContext,
+                    rulePattern = pattern,
+                    matchType = matchType,
+                    sender = sender,
+                    senderName = senderName,
+                    message = message,
+                    app = app
+                )
+
+                val newHit = JSONObject().apply {
+                    put("ruleId", ruleId)
+                    put("rulePattern", pattern)
+                    put("matchType", matchType)
+                    put("sender", sender)
+                    put("senderName", senderName)
+                    put("message", message)
+                    put("app", app)
+                    put("timestampMs", timestampMs)
+                }
+                val mergedHits = JSONArray().apply {
+                    put(newHit)
+                    val limit = minOf(hitsArray.length(), 99)
+                    for (h in 0 until limit) {
+                        put(hitsArray.get(h))
+                    }
+                }
+                prefs.edit().putString("flutter.keyword_alert_hits_v1", mergedHits.toString()).apply()
+                notifiedAny = true
+            }
+            return notifiedAny
+        } catch (e: Exception) {
+            Log.w(TAG, "checkAndFireKeywordAlerts error: ${e.message}")
+            return false
+        }
+    }
 
     /**
      * Check if auto-capture is enabled in Flutter settings and trigger if cooldown allows.
@@ -2045,6 +2149,15 @@ class NotificationListener : NotificationListenerService() {
             val hint = determineMediaSubdirHint(text, packageName == WHATSAPP_BUSINESS_PACKAGE)
             MediaWatcherService.triggerImmediateScan(applicationContext, hint, "notification_saved", targetSender = title)
         }
+
+        // Evaluate keyword & contact alert rules natively so alerts fire even when UI is closed
+        val keywordAlertNotified = checkAndFireKeywordAlerts(
+            sender = title,
+            senderName = senderName,
+            message = text,
+            app = packageName,
+            timestampMs = timestamp
+        )
         
         // ── SECONDARY STORAGE: Throttled JSON queue for Flutter UI refresh ──
         // Only write to the JSON file periodically to reduce disk I/O.
@@ -2088,6 +2201,7 @@ class NotificationListener : NotificationListenerService() {
                         put("chatId", title)
                         put("senderId", senderName)
                         if (insertedMsgId != null) put("messageId", insertedMsgId)
+                        if (keywordAlertNotified) put("keywordAlertNotified", true)
                         if (avatarPath != null) put("avatarPath", avatarPath)
                         if (mediaPath != null) put("mediaPath", mediaPath)
                     })
@@ -2169,6 +2283,16 @@ class NotificationListener : NotificationListenerService() {
                 }
                 notif.put("chatId", notif.optString("title"))
                 notif.put("senderId", notif.optString("senderName", notif.optString("title")))
+                val alerted = checkAndFireKeywordAlerts(
+                    sender = notif.optString("title", ""),
+                    senderName = notif.optString("senderName", ""),
+                    message = notif.optString("text", ""),
+                    app = notif.optString("packageName", ""),
+                    timestampMs = notif.optLong("timestamp", System.currentTimeMillis())
+                )
+                if (alerted) {
+                    notif.put("keywordAlertNotified", true)
+                }
             }
             // Trigger immediate SAF scan for ALL distinct WhatsApp senders in
             // the batch — not just the first one. Previously only the first

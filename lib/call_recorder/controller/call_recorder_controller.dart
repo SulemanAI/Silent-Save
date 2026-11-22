@@ -25,6 +25,8 @@ class CallRecorderController extends ChangeNotifier {
   bool _consentAccepted = false;
   bool _batteryExempt = true;
   bool _autoRecordEnabled = true;
+  bool _autoDeleteEnabled = true;
+  int _lastPurgedCount = 0;
   bool _accessibilityEnabled = false;
   bool _micPermissionGranted = false;
   bool _isLoadingRecordings = true;
@@ -51,10 +53,42 @@ class CallRecorderController extends ChangeNotifier {
   bool get consentAccepted => _consentAccepted;
   bool get batteryExempt => _batteryExempt;
   bool get autoRecordEnabled => _autoRecordEnabled;
+  bool get autoDeleteEnabled => _autoDeleteEnabled;
+  int get lastPurgedCount => _lastPurgedCount;
   bool get accessibilityEnabled => _accessibilityEnabled;
   bool get micPermissionGranted => _micPermissionGranted;
   bool get isLoadingRecordings => _isLoadingRecordings;
   List<CallRecording> get recordings => _recordings;
+
+  // ── Storage Meter Metrics ────────────────────────────────────────────
+
+  int get totalStorageBytes =>
+      _recordings.fold<int>(0, (sum, r) => sum + r.sizeBytes);
+
+  int get voiceStorageBytes => _recordings
+      .where((r) => r.mode == CallRecordingMode.voice)
+      .fold<int>(0, (sum, r) => sum + r.sizeBytes);
+
+  int get videoStorageBytes => _recordings
+      .where((r) => r.mode == CallRecordingMode.video)
+      .fold<int>(0, (sum, r) => sum + r.sizeBytes);
+
+  int get voiceRecordingCount =>
+      _recordings.where((r) => r.mode == CallRecordingMode.voice).length;
+
+  int get videoRecordingCount =>
+      _recordings.where((r) => r.mode == CallRecordingMode.video).length;
+
+  int get expiredRecordingCount {
+    final cutoff = DateTime.now().subtract(
+      const Duration(days: CallRecordingRepository.retentionDays),
+    );
+    return _recordings.where((r) => r.createdAt.isBefore(cutoff)).length;
+  }
+
+  double get storageMeterProgress =>
+      (totalStorageBytes / CallRecordingRepository.storageMeterReferenceBytes)
+          .clamp(0.0, 1.0);
 
   // ── Initialization & Lifecycle ───────────────────────────────────────
 
@@ -63,10 +97,19 @@ class CallRecorderController extends ChangeNotifier {
     _audioSource = await _repository.getPreferredAudioSource();
     _selectedMode = await _repository.getPreferredMode();
     _autoRecordEnabled = await _repository.getAutoRecordEnabled();
-    _batteryExempt = await _repository.isBatteryOptimizationExempt();
-    _accessibilityEnabled = await _repository.isAccessibilityServiceEnabled();
+    _autoDeleteEnabled = await _repository.getAutoDeleteEnabled();
+    try {
+      _batteryExempt = await _repository.isBatteryOptimizationExempt();
+    } catch (_) {}
+    try {
+      _accessibilityEnabled = await _repository.isAccessibilityServiceEnabled();
+    } catch (_) {}
     try {
       _micPermissionGranted = await Permission.microphone.isGranted;
+    } catch (_) {}
+
+    try {
+      _lastPurgedCount = await _repository.purgeExpiredRecordings();
     } catch (_) {}
 
     // Load cached SQLite rows immediately for instant UI, then reconcile MediaStore
@@ -87,6 +130,7 @@ class CallRecorderController extends ChangeNotifier {
     try {
       _audioSource = await _repository.getPreferredAudioSource();
       _autoRecordEnabled = await _repository.getAutoRecordEnabled();
+      _autoDeleteEnabled = await _repository.getAutoDeleteEnabled();
       _batteryExempt = await _repository.isBatteryOptimizationExempt();
       _accessibilityEnabled = await _repository.isAccessibilityServiceEnabled();
       try {
@@ -158,7 +202,11 @@ class CallRecorderController extends ChangeNotifier {
       _status = CallRecorderStatus.idle;
       _elapsedMs = 0;
       _activeFileName = null;
-      unawaited(_loadRecordingsInternal(syncWithMediaStore: true));
+      unawaited(
+        _repository.purgeExpiredRecordings().then(
+          (_) => _loadRecordingsInternal(syncWithMediaStore: true),
+        ),
+      );
     } else if (event.status == CallRecorderStatus.recording) {
       _errorCode = null;
       _errorMessage = null;
@@ -210,6 +258,27 @@ class CallRecorderController extends ChangeNotifier {
     if (enabled && !_micPermissionGranted) {
       await ensureMicrophonePermission();
     }
+  }
+
+  Future<int> setAutoDeleteEnabled(bool enabled) async {
+    _autoDeleteEnabled = enabled;
+    notifyListeners();
+    await _repository.setAutoDeleteEnabled(enabled);
+    if (enabled) {
+      return purgeExpiredNow();
+    }
+    return 0;
+  }
+
+  Future<int> purgeExpiredNow({bool force = false}) async {
+    final count = await _repository.purgeExpiredRecordings(force: force);
+    _lastPurgedCount = count;
+    if (count > 0) {
+      await _loadRecordingsInternal(syncWithMediaStore: false);
+    } else {
+      notifyListeners();
+    }
+    return count;
   }
 
   Future<bool> ensureMicrophonePermission() async {
@@ -309,20 +378,67 @@ class CallRecorderController extends ChangeNotifier {
       id: id,
       newDisplayName: newName,
     );
+    CallRecording? finalItem;
     _recordings = _recordings
-        .map((r) => r.id == id ? updated : r)
+        .map((r) {
+          if (r.id != id) return r;
+          finalItem = updated.hasNote
+              ? updated
+              : updated.copyWith(note: r.note, clearNote: !r.hasNote);
+          return finalItem!;
+        })
         .toList(growable: false);
     notifyListeners();
-    return updated;
+    return finalItem ?? updated;
   }
 
+  Future<CallRecording?> updateRecordingNote(int id, String? note) async {
+    final trimmed = note?.trim();
+    final normalized = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+    await _repository.updateRecordingNote(id: id, note: normalized);
+    CallRecording? updatedItem;
+    _recordings = _recordings
+        .map((r) {
+          if (r.id != id) return r;
+          updatedItem = r.copyWith(
+            note: normalized,
+            clearNote: normalized == null,
+          );
+          return updatedItem!;
+        })
+        .toList(growable: false);
+    notifyListeners();
+    return updatedItem;
+  }
+
+  /// Soft-deletes a call recording by moving it to Call Recordings Trash.
   Future<bool> deleteRecording(int id) async {
-    final ok = await _repository.deleteRecording(id);
+    final ok = await _repository.moveRecordingToTrash(id);
     if (ok) {
       _recordings = _recordings.where((r) => r.id != id).toList(growable: false);
       notifyListeners();
     }
     return ok;
+  }
+
+  Future<List<CallRecording>> getTrashedRecordings() {
+    return _repository.getTrashedRecordings();
+  }
+
+  Future<bool> restoreRecording(int id) async {
+    final ok = await _repository.restoreRecordingFromTrash(id);
+    if (ok) {
+      await _loadRecordingsInternal(syncWithMediaStore: false);
+    }
+    return ok;
+  }
+
+  Future<bool> permanentlyDeleteRecording(int id, {String? filePath}) {
+    return _repository.permanentlyDeleteRecording(id, filePath: filePath);
+  }
+
+  Future<int> emptyTrash() {
+    return _repository.emptyCallRecordingsTrash();
   }
 
   Future<String> getReadableFilePath(int id) {

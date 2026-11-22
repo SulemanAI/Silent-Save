@@ -1218,10 +1218,7 @@ class _HomeScreenState extends State<HomeScreen>
           avatarPath = convBase['latestAvatarPath']?.toString();
         } catch (_) {}
 
-        final bool hasAvatar =
-            avatarPath != null &&
-            avatarPath.isNotEmpty &&
-            File(avatarPath).existsSync();
+        final bool hasAvatar = isValidImageFile(avatarPath);
 
         return _buildSearchResultCard(
           message: message,
@@ -1284,6 +1281,8 @@ class _HomeScreenState extends State<HomeScreen>
                   backgroundImage: avatarPath != null
                       ? FileImage(File(avatarPath))
                       : null,
+                  onBackgroundImageError:
+                      avatarPath != null ? (_, _) {} : null,
                   child: avatarPath == null
                       ? Text(
                           senderText.isNotEmpty
@@ -1626,10 +1625,7 @@ class _HomeScreenState extends State<HomeScreen>
     final String rawSender = _sanitizeText(conversation['sender']?.toString());
     final String sender = rawSender.isNotEmpty ? rawSender : 'Unknown';
     final String? avatarPath = conversation['latestAvatarPath']?.toString();
-    final bool hasAvatar =
-        avatarPath != null &&
-        avatarPath.isNotEmpty &&
-        File(avatarPath).existsSync();
+    final bool hasAvatar = isValidImageFile(avatarPath);
 
     final String? lastMediaPath = conversation['lastMediaPath']?.toString();
     final bool hasMediaFile =
@@ -1791,7 +1787,7 @@ class _HomeScreenState extends State<HomeScreen>
                               return FadeTransition(
                                 opacity: animation,
                                 child: FullScreenMediaViewer(
-                                  paths: [avatarPath],
+                                  paths: [avatarPath!],
                                   heroTags: ['avatar_${sender}_$appPackage'],
                                   type: 'image',
                                   reverseOrder: true,
@@ -1828,8 +1824,9 @@ class _HomeScreenState extends State<HomeScreen>
                               shape: BoxShape.circle,
                               image: hasAvatar
                                   ? DecorationImage(
-                                      image: FileImage(File(avatarPath)),
+                                      image: FileImage(File(avatarPath!)),
                                       fit: BoxFit.cover,
+                                      onError: (_, _) {},
                                     )
                                   : null,
                               boxShadow: [

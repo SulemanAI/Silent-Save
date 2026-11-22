@@ -15,6 +15,7 @@ class DatabaseHelper {
   // The cleanup holds a multi-UPDATE transaction and if called simultaneously
   // from startup + HomeScreen + native service it causes DB lock errors.
   bool _cleanupRunning = false;
+  bool _callRecordingsExtraColsChecked = false;
   DateTime? _lastCleanupRun;
   static const _cleanupMinInterval = Duration(minutes: 5);
 
@@ -52,12 +53,52 @@ class DatabaseHelper {
     await _ensureColumns(db);
     // Safety net: ensure call_recordings table exists even if NativeDatabaseHelper opened DB first at v9
     await _createCallRecordingsTable(db);
+    await _removeDuplicateMessages(db);
     // Do NOT call cleanupCorruptedMediaLinks here — the native NativeDatabaseHelper
     // also runs it on every service start. Running it during DB init while the
     // native side is actively writing causes immediate DB lock errors.
     // The cleanup is called lazily from HomeScreen with the run-once guard.
 
     return db;
+  }
+
+  Future<void> _removeDuplicateMessages(Database db) async {
+    await db.transaction((txn) async {
+      final duplicates = await txn.rawQuery('''
+        SELECT newer.id as duplicateId,
+               older.id as keepId,
+               newer.mediaPath as duplicateMedia
+        FROM messages newer
+        JOIN messages older
+          ON older.sender = newer.sender
+         AND older.app = newer.app
+         AND older.message = newer.message
+         AND older.id < newer.id
+         AND ABS(older.timestamp - newer.timestamp) <= 2000
+         AND COALESCE(NULLIF(TRIM(older.senderName), ''), older.sender)
+             = COALESCE(NULLIF(TRIM(newer.senderName), ''), newer.sender)
+        WHERE newer.isDeleted = 0
+      ''');
+
+      for (final duplicate in duplicates) {
+        final keepId = duplicate['keepId'] as int;
+        final duplicateId = duplicate['duplicateId'] as int;
+        final duplicateMedia = duplicate['duplicateMedia'] as String?;
+
+        if (duplicateMedia != null && duplicateMedia.isNotEmpty) {
+          await txn.rawUpdate(
+            '''
+            UPDATE messages
+            SET mediaPath = ?
+            WHERE id = ?
+              AND (mediaPath IS NULL OR mediaPath = '')
+            ''',
+            [duplicateMedia, keepId],
+          );
+        }
+        await txn.delete('messages', where: 'id = ?', whereArgs: [duplicateId]);
+      }
+    });
   }
 
   /// Verify critical columns exist and add them if missing.
@@ -141,8 +182,8 @@ class DatabaseHelper {
       // Add media_attachments table for SAF-captured WhatsApp media files
       await _createMediaAttachmentsTable(db);
 
-    // call_recordings table (v10)
-    await _createCallRecordingsTable(db);
+      // call_recordings table (v10)
+      await _createCallRecordingsTable(db);
     }
     if (oldVersion < 8) {
       await db.execute('''
@@ -405,6 +446,30 @@ class DatabaseHelper {
     return inserted;
   }
 
+  /// Encrypts a plaintext message row previously inserted natively when
+  /// Flutter-side encryption is enabled, avoiding duplicate row insertion.
+  Future<void> encryptNativeMessageInPlace(
+    int id,
+    String plainText, {
+    String? mediaPath,
+    String? avatarPath,
+  }) async {
+    if (!await _encryptionService.isEncryptionEnabled()) return;
+    final db = await database;
+    final encrypted = await _encryptionService.encrypt(plainText);
+    final updates = <String, Object?>{
+      'message': encrypted,
+      if (mediaPath != null && mediaPath.isNotEmpty) 'mediaPath': mediaPath,
+      if (avatarPath != null && avatarPath.isNotEmpty) 'avatarPath': avatarPath,
+    };
+    await db.update(
+      'messages',
+      updates,
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
   Future<List<MessageModel>> getAllMessages() async {
     final db = await database;
     final result = await db.query('messages', orderBy: 'timestamp DESC');
@@ -526,18 +591,19 @@ class DatabaseHelper {
   }) async {
     final db = await database;
     final whereClause = senderName != null && senderName.isNotEmpty
-        ? 'sender = ? AND mediaPath IS NOT NULL AND mediaPath != \'\' AND COALESCE(NULLIF(TRIM(senderName), \'\'), sender) = ?'
-        : 'sender = ? AND mediaPath IS NOT NULL AND mediaPath != \'\'';
+        ? 'sender = ? AND isDeleted = 0 AND mediaPath IS NOT NULL AND mediaPath != \'\' AND COALESCE(NULLIF(TRIM(senderName), \'\'), sender) = ?'
+        : 'sender = ? AND isDeleted = 0 AND mediaPath IS NOT NULL AND mediaPath != \'\'';
     final whereArgs = senderName != null && senderName.isNotEmpty
         ? [sender, senderName]
         : [sender];
 
-    final result = await db.query(
-      'messages',
-      where: whereClause,
-      whereArgs: whereArgs,
-      orderBy: 'timestamp DESC',
-    );
+    final result = await db.rawQuery('''
+      SELECT *
+      FROM messages
+      WHERE $whereClause
+      GROUP BY timestamp, message, mediaPath
+      ORDER BY timestamp DESC
+      ''', whereArgs);
 
     return result.map((map) => MessageModel.fromMap(map)).toList();
   }
@@ -554,18 +620,20 @@ class DatabaseHelper {
         ? [sender, senderName]
         : [sender];
 
-    final result = await db.rawQuery(
-      '''
-      SELECT 
+    final result = await db.rawQuery('''
+      SELECT
         date(timestamp / 1000, 'unixepoch', 'localtime') as day,
         COUNT(*) as count
-      FROM messages
-      WHERE sender = ? AND isDeleted = 0$whereSenderClause
+      FROM (
+        SELECT timestamp, message,
+               COALESCE(mediaPath, '') as mediaKey
+        FROM messages
+        WHERE sender = ? AND isDeleted = 0$whereSenderClause
+        GROUP BY timestamp, message, COALESCE(mediaPath, '')
+      )
       GROUP BY day
       ORDER BY day ASC
-    ''',
-      whereArgs,
-    );
+    ''', whereArgs);
     return result;
   }
 
@@ -581,14 +649,25 @@ class DatabaseHelper {
         ? [sender, senderName]
         : [sender];
 
-    final totalResult = await db.rawQuery(
-      'SELECT COUNT(*) as count FROM messages WHERE sender = ? AND isDeleted = 0$whereSenderClause',
-      whereArgs,
-    );
-    final mediaResult = await db.rawQuery(
-      'SELECT COUNT(*) as count FROM messages WHERE sender = ? AND isDeleted = 0 AND mediaPath IS NOT NULL AND mediaPath != \'\'$whereSenderClause',
-      whereArgs,
-    );
+    final totalResult = await db.rawQuery('''
+      SELECT COUNT(*) as count
+      FROM (
+        SELECT message, timestamp, COALESCE(mediaPath, '') as mediaKey
+        FROM messages
+        WHERE sender = ? AND isDeleted = 0$whereSenderClause
+        GROUP BY timestamp, message, COALESCE(mediaPath, '')
+      )
+      ''', whereArgs);
+    final mediaResult = await db.rawQuery('''
+      SELECT COUNT(*) as count
+      FROM (
+        SELECT message, timestamp, mediaPath
+        FROM messages
+        WHERE sender = ? AND isDeleted = 0
+          AND mediaPath IS NOT NULL AND mediaPath != ''$whereSenderClause
+        GROUP BY timestamp, message, mediaPath
+      )
+      ''', whereArgs);
 
     int totalCount = totalResult.isNotEmpty
         ? totalResult.first['count'] as int
@@ -602,29 +681,50 @@ class DatabaseHelper {
 
   /// Get detailed stats per member for a group conversation.
   /// Returns a list of maps containing: name, messageCount, mediaCount, lastTimestamp.
-  Future<List<Map<String, dynamic>>> getGroupMembersWithStats(String sender) async {
+  Future<List<Map<String, dynamic>>> getGroupMembersWithStats(
+    String sender,
+  ) async {
     final db = await database;
     final result = await db.rawQuery(
       '''
-      SELECT 
-        COALESCE(NULLIF(TRIM(senderName), ''), sender) as memberName, 
+      SELECT
+        memberName,
         COUNT(*) as messageCount,
         COALESCE(SUM(CASE WHEN mediaPath IS NOT NULL AND mediaPath != '' THEN 1 ELSE 0 END), 0) as mediaCount,
         MAX(timestamp) as lastTimestamp
-      FROM messages 
-      WHERE sender = ? AND isDeleted = 0 
-      GROUP BY COALESCE(NULLIF(TRIM(senderName), ''), sender)
+      FROM (
+        SELECT
+          COALESCE(NULLIF(TRIM(senderName), ''), sender) as memberName,
+          message,
+          timestamp,
+          mediaPath
+        FROM messages
+        WHERE sender = ? AND isDeleted = 0
+        GROUP BY
+          COALESCE(NULLIF(TRIM(senderName), ''), sender),
+          timestamp,
+          message,
+          COALESCE(mediaPath, '')
+      )
+      GROUP BY memberName
       ORDER BY messageCount DESC, memberName COLLATE NOCASE ASC
     ''',
       [sender],
     );
 
-    return result.map((row) => {
-      'name': (row['memberName'] as String? ?? '').trim(),
-      'messageCount': (row['messageCount'] as num? ?? 0).toInt(),
-      'mediaCount': (row['mediaCount'] as num? ?? 0).toInt(),
-      'lastTimestamp': row['lastTimestamp'] != null ? (row['lastTimestamp'] as num).toInt() : null,
-    }).where((m) => (m['name'] as String).isNotEmpty).toList();
+    return result
+        .map(
+          (row) => {
+            'name': (row['memberName'] as String? ?? '').trim(),
+            'messageCount': (row['messageCount'] as num? ?? 0).toInt(),
+            'mediaCount': (row['mediaCount'] as num? ?? 0).toInt(),
+            'lastTimestamp': row['lastTimestamp'] != null
+                ? (row['lastTimestamp'] as num).toInt()
+                : null,
+          },
+        )
+        .where((m) => (m['name'] as String).isNotEmpty)
+        .toList();
   }
 
   /// Get message counts per member for a group conversation.
@@ -633,12 +733,24 @@ class DatabaseHelper {
     final db = await database;
     final result = await db.rawQuery(
       '''
-      SELECT 
-        COALESCE(NULLIF(TRIM(senderName), ''), sender) as memberName, 
-        COUNT(*) as count 
-      FROM messages 
-      WHERE sender = ? AND isDeleted = 0 
-      GROUP BY COALESCE(NULLIF(TRIM(senderName), ''), sender)
+      SELECT
+        memberName,
+        COUNT(*) as count
+      FROM (
+        SELECT
+          COALESCE(NULLIF(TRIM(senderName), ''), sender) as memberName,
+          message,
+          timestamp,
+          COALESCE(mediaPath, '') as mediaKey
+        FROM messages
+        WHERE sender = ? AND isDeleted = 0
+        GROUP BY
+          COALESCE(NULLIF(TRIM(senderName), ''), sender),
+          timestamp,
+          message,
+          COALESCE(mediaPath, '')
+      )
+      GROUP BY memberName
       ORDER BY count DESC, memberName COLLATE NOCASE ASC
     ''',
       [sender],
@@ -677,12 +789,12 @@ class DatabaseHelper {
         ? [sender, senderName]
         : [sender];
 
-    final result = await db.query(
-      'messages',
-      columns: ['message'],
-      where: whereClause,
-      whereArgs: whereArgs,
-    );
+    final result = await db.rawQuery('''
+      SELECT message
+      FROM messages
+      WHERE $whereClause
+      GROUP BY timestamp, message, COALESCE(mediaPath, '')
+      ''', whereArgs);
 
     final messages = <String>[];
     final isEnc = await _encryptionService.isEncryptionEnabled();
@@ -712,7 +824,12 @@ class DatabaseHelper {
         m.isGroupChat,
         m.avatarPath,
         m.mediaPath as lastMediaPath,
-        (SELECT COUNT(*) FROM messages m2 WHERE m2.sender = m.sender AND m2.app = m.app AND m2.isDeleted = 0) as messageCount,
+        (SELECT COUNT(*) FROM (
+          SELECT m2.message, m2.timestamp, COALESCE(m2.mediaPath, '') as mediaKey
+          FROM messages m2
+          WHERE m2.sender = m.sender AND m2.app = m.app AND m2.isDeleted = 0
+          GROUP BY m2.message, m2.timestamp, COALESCE(m2.mediaPath, '')
+        )) as messageCount,
         (SELECT COUNT(*) FROM messages m3 WHERE m3.sender = m.sender AND m3.app = m.app AND m3.isRead = 0 AND m3.isDeleted = 0) as unreadCount,
         (SELECT avatarPath FROM messages m5 WHERE m5.sender = m.sender AND m5.app = m.app AND m5.avatarPath IS NOT NULL AND m5.avatarPath != '' ORDER BY m5.timestamp DESC LIMIT 1) as latestAvatarPath
       FROM messages m
@@ -743,14 +860,18 @@ class DatabaseHelper {
           );
           mutableRow['lastMessage'] = decryptedMessage.toWellFormed();
         } catch (e) {
-          mutableRow['lastMessage'] = (row['lastMessage']?.toString() ?? '').toWellFormed();
+          mutableRow['lastMessage'] = (row['lastMessage']?.toString() ?? '')
+              .toWellFormed();
         }
       } else {
-        mutableRow['lastMessage'] = (row['lastMessage']?.toString() ?? '').toWellFormed();
+        mutableRow['lastMessage'] = (row['lastMessage']?.toString() ?? '')
+            .toWellFormed();
       }
       mutableRow['sender'] = (row['sender']?.toString() ?? '').toWellFormed();
       if (mutableRow['lastSenderName'] != null) {
-        mutableRow['lastSenderName'] = mutableRow['lastSenderName'].toString().toWellFormed();
+        mutableRow['lastSenderName'] = mutableRow['lastSenderName']
+            .toString()
+            .toWellFormed();
       }
       safeResults.add(mutableRow);
     }
@@ -1113,7 +1234,11 @@ class DatabaseHelper {
   /// Updates the mediaPath of a message when a SAF file is successfully matched.
   /// Enforces 1-to-1 uniqueness: a mediaPath can never be assigned to more than one message.
   /// When [expectedSender] is provided, validates that the message belongs to that sender.
-  Future<int> updateMessageMediaPath(int messageId, String mediaPath, [String? expectedSender]) async {
+  Future<int> updateMessageMediaPath(
+    int messageId,
+    String mediaPath, [
+    String? expectedSender,
+  ]) async {
     final db = await database;
 
     if (expectedSender != null && expectedSender.trim().isNotEmpty) {
@@ -1126,7 +1251,9 @@ class DatabaseHelper {
       );
       if (msg.isNotEmpty) {
         final s = (msg.first['sender'] as String? ?? '').trim().toLowerCase();
-        final sn = (msg.first['senderName'] as String? ?? '').trim().toLowerCase();
+        final sn = (msg.first['senderName'] as String? ?? '')
+            .trim()
+            .toLowerCase();
         final es = expectedSender.trim().toLowerCase();
         if (s != es && sn != es) {
           debugPrint(
@@ -1275,12 +1402,17 @@ class DatabaseHelper {
     // Guard: skip if already running (e.g. called from HomeScreen while native
     // service is also running it on connect)
     if (_cleanupRunning) {
-      debugPrint('[DatabaseHelper] cleanupCorruptedMediaLinks skipped (already running)');
+      debugPrint(
+        '[DatabaseHelper] cleanupCorruptedMediaLinks skipped (already running)',
+      );
       return;
     }
     final now = DateTime.now();
-    if (_lastCleanupRun != null && now.difference(_lastCleanupRun!) < _cleanupMinInterval) {
-      debugPrint('[DatabaseHelper] cleanupCorruptedMediaLinks skipped (ran ${now.difference(_lastCleanupRun!).inSeconds}s ago)');
+    if (_lastCleanupRun != null &&
+        now.difference(_lastCleanupRun!) < _cleanupMinInterval) {
+      debugPrint(
+        '[DatabaseHelper] cleanupCorruptedMediaLinks skipped (ran ${now.difference(_lastCleanupRun!).inSeconds}s ago)',
+      );
       return;
     }
     _cleanupRunning = true;
@@ -1494,8 +1626,11 @@ class DatabaseHelper {
 
       // 6. Auto-reconcile orphaned recent media placeholders (last 24 hours)
       try {
-        final recentCutoff = DateTime.now().subtract(const Duration(hours: 24)).millisecondsSinceEpoch;
-        final unlinkedRows = await db.rawQuery('''
+        final recentCutoff = DateTime.now()
+            .subtract(const Duration(hours: 24))
+            .millisecondsSinceEpoch;
+        final unlinkedRows = await db.rawQuery(
+          '''
           SELECT id, sender, senderName, message, timestamp 
           FROM messages 
           WHERE (mediaPath IS NULL OR mediaPath = '') 
@@ -1503,7 +1638,9 @@ class DatabaseHelper {
             AND timestamp >= ?
             AND message NOT LIKE 'Reacted %'
           ORDER BY timestamp DESC
-        ''', [recentCutoff]);
+        ''',
+          [recentCutoff],
+        );
 
         for (final row in unlinkedRows) {
           final mId = row['id'] as int;
@@ -1513,16 +1650,25 @@ class DatabaseHelper {
           final mTs = row['timestamp'] as int;
 
           String? targetType;
-          if (mText.contains('photo') || mText.contains('image') || mText.contains('📷') || mText.contains('🖼')) {
+          if (mText.contains('photo') ||
+              mText.contains('image') ||
+              mText.contains('📷') ||
+              mText.contains('🖼')) {
             targetType = 'image';
-          } else if (mText.contains('video') || mText.contains('📹') || mText.contains('🎥')) {
+          } else if (mText.contains('video') ||
+              mText.contains('📹') ||
+              mText.contains('🎥')) {
             targetType = 'video';
-          } else if (mText.contains('document') || mText.contains('file') || mText.contains('📄') || mText.contains('📎')) {
+          } else if (mText.contains('document') ||
+              mText.contains('file') ||
+              mText.contains('📄') ||
+              mText.contains('📎')) {
             targetType = 'document';
           }
           if (targetType == null) continue;
 
-          final attachRows = await db.rawQuery('''
+          final attachRows = await db.rawQuery(
+            '''
             SELECT id, file_path, sender_name 
             FROM media_attachments 
             WHERE matched = 0 
@@ -1531,15 +1677,25 @@ class DatabaseHelper {
               AND file_path NOT IN (SELECT mediaPath FROM messages WHERE mediaPath IS NOT NULL AND mediaPath != '')
             ORDER BY ABS(captured_at - ?) ASC 
             LIMIT 1
-          ''', [targetType, mSender, mSenderName, mTs]);
+          ''',
+            [targetType, mSender, mSenderName, mTs],
+          );
 
           if (attachRows.isNotEmpty) {
             final aId = attachRows.first['id'] as int;
             final fPath = attachRows.first['file_path'] as String;
             if (File(fPath).existsSync() && File(fPath).lengthSync() > 0) {
-              await db.execute('UPDATE messages SET mediaPath = ? WHERE id = ?', [fPath, mId]);
-              await db.execute('UPDATE media_attachments SET matched = 1, notification_id = ?, sender_name = ? WHERE id = ?', [mId, mSender, aId]);
-              debugPrint('[DatabaseHelper] Auto-reconciled orphaned $targetType $fPath -> message #$mId ($mSender)');
+              await db.execute(
+                'UPDATE messages SET mediaPath = ? WHERE id = ?',
+                [fPath, mId],
+              );
+              await db.execute(
+                'UPDATE media_attachments SET matched = 1, notification_id = ?, sender_name = ? WHERE id = ?',
+                [mId, mSender, aId],
+              );
+              debugPrint(
+                '[DatabaseHelper] Auto-reconciled orphaned $targetType $fPath -> message #$mId ($mSender)',
+              );
             }
           }
         }
@@ -1580,7 +1736,10 @@ class DatabaseHelper {
         size_bytes INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         is_partial INTEGER NOT NULL DEFAULT 0,
-        backup_synced INTEGER NOT NULL DEFAULT 0
+        backup_synced INTEGER NOT NULL DEFAULT 0,
+        note TEXT,
+        is_trashed INTEGER NOT NULL DEFAULT 0,
+        trashed_at INTEGER
       )
     ''');
     await db.execute('''
@@ -1593,18 +1752,154 @@ class DatabaseHelper {
     ''');
   }
 
-  /// Queries all call recordings from SQLite ordered newest-first.
-  Future<List<Map<String, dynamic>>> getCallRecordings({String? mode}) async {
+  Future<void> _ensureCallRecordingsExtraColumns(Database db) async {
+    if (_callRecordingsExtraColsChecked) return;
+    try {
+      final cols = await db.rawQuery('PRAGMA table_info(call_recordings)');
+      final colNames = cols.map((c) => c['name']?.toString() ?? '').toSet();
+      if (!colNames.contains('note')) {
+        await db.execute('ALTER TABLE call_recordings ADD COLUMN note TEXT');
+      }
+      if (!colNames.contains('is_trashed')) {
+        await db.execute(
+          'ALTER TABLE call_recordings ADD COLUMN is_trashed INTEGER NOT NULL DEFAULT 0',
+        );
+      }
+      if (!colNames.contains('trashed_at')) {
+        await db.execute(
+          'ALTER TABLE call_recordings ADD COLUMN trashed_at INTEGER',
+        );
+      }
+      _callRecordingsExtraColsChecked = true;
+    } catch (e) {
+      debugPrint('[DatabaseHelper] _ensureCallRecordingsExtraColumns skipped: $e');
+    }
+  }
+
+  /// Queries call recordings from SQLite ordered newest-first.
+  /// Excludes trashed items unless [includeTrashed] is true.
+  Future<List<Map<String, dynamic>>> getCallRecordings({
+    String? mode,
+    bool includeTrashed = false,
+  }) async {
     final db = await database;
+    await _ensureCallRecordingsExtraColumns(db);
+    final trashedClause = includeTrashed ? '' : 'COALESCE(is_trashed, 0) = 0';
     if (mode != null && mode.isNotEmpty) {
+      final where = trashedClause.isEmpty
+          ? 'mode = ?'
+          : '$trashedClause AND mode = ?';
       return db.query(
         'call_recordings',
-        where: 'mode = ?',
+        where: where,
         whereArgs: [mode],
         orderBy: 'created_at DESC',
       );
     }
-    return db.query('call_recordings', orderBy: 'created_at DESC');
+    return db.query(
+      'call_recordings',
+      where: trashedClause.isEmpty ? null : trashedClause,
+      orderBy: 'created_at DESC',
+    );
+  }
+
+  /// Returns only call recordings currently in the Call Recordings Trash.
+  Future<List<Map<String, dynamic>>> getTrashedCallRecordings() async {
+    final db = await database;
+    await _ensureCallRecordingsExtraColumns(db);
+    return db.query(
+      'call_recordings',
+      where: 'COALESCE(is_trashed, 0) = 1',
+      orderBy: 'COALESCE(trashed_at, created_at) DESC',
+    );
+  }
+
+  /// Returns IDs of call recordings currently in Call Recordings Trash.
+  Future<Set<int>> getTrashedCallRecordingIds() async {
+    final db = await database;
+    await _ensureCallRecordingsExtraColumns(db);
+    final rows = await db.query(
+      'call_recordings',
+      columns: ['id'],
+      where: 'COALESCE(is_trashed, 0) = 1',
+    );
+    return rows
+        .map((r) => (r['id'] as num?)?.toInt())
+        .whereType<int>()
+        .toSet();
+  }
+
+  /// Soft-deletes a call recording by moving it into Call Recordings Trash.
+  Future<int> moveCallRecordingToTrash(int id, {int? trashedAtMs}) async {
+    final db = await database;
+    await _ensureCallRecordingsExtraColumns(db);
+    return db.update(
+      'call_recordings',
+      {
+        'is_trashed': 1,
+        'trashed_at': trashedAtMs ?? DateTime.now().millisecondsSinceEpoch,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  /// Restores a call recording from Call Recordings Trash back to the main list.
+  Future<int> restoreCallRecordingFromTrash(int id) async {
+    final db = await database;
+    await _ensureCallRecordingsExtraColumns(db);
+    return db.update(
+      'call_recordings',
+      {'is_trashed': 0, 'trashed_at': null},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  /// Persists or clears the user note on a call recording by [id].
+  Future<int> updateCallRecordingNote(int id, String? note) async {
+    final db = await database;
+    await _ensureCallRecordingsExtraColumns(db);
+    final trimmed = note?.trim();
+    return db.update(
+      'call_recordings',
+      {'note': (trimmed == null || trimmed.isEmpty) ? null : trimmed},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  /// Returns a lookup map of call recording `id -> note` for non-empty notes.
+  Future<Map<int, String>> getCallRecordingNotesById() async {
+    final db = await database;
+    await _ensureCallRecordingsExtraColumns(db);
+    final rows = await db.query(
+      'call_recordings',
+      columns: ['id', 'note'],
+      where: "note IS NOT NULL AND TRIM(note) != ''",
+    );
+    final result = <int, String>{};
+    for (final row in rows) {
+      final id = (row['id'] as num?)?.toInt();
+      final note = row['note'] as String?;
+      if (id != null && note != null && note.trim().isNotEmpty) {
+        result[id] = note;
+      }
+    }
+    return result;
+  }
+
+  /// Updates `display_name` directly in SQLite (used as desktop/FFI fallback when
+  /// the Android MediaStore rename channel is unavailable).
+  Future<int> updateCallRecordingDisplayName(int id, String displayName) async {
+    final db = await database;
+    await _ensureCallRecordingsExtraColumns(db);
+    return db.update(
+      'call_recordings',
+      {'display_name': displayName},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
   }
 
   /// Calculates total bytes used by call recordings tracked in SQLite.
@@ -1629,7 +1924,10 @@ class DatabaseHelper {
   }
 
   /// Marks a call recording as backed up to external/cloud storage.
-  Future<int> markCallRecordingBackupSynced(int id, {bool synced = true}) async {
+  Future<int> markCallRecordingBackupSynced(
+    int id, {
+    bool synced = true,
+  }) async {
     final db = await database;
     return db.update(
       'call_recordings',
@@ -1637,5 +1935,240 @@ class DatabaseHelper {
       where: 'id = ?',
       whereArgs: [id],
     );
+  }
+
+  /// Returns call recordings whose `created_at` is strictly older than [retentionDays].
+  Future<List<Map<String, dynamic>>> getExpiredCallRecordings({
+    int retentionDays = 15,
+  }) async {
+    final db = await database;
+    final cutoffMs = DateTime.now()
+        .subtract(Duration(days: retentionDays))
+        .millisecondsSinceEpoch;
+    return db.query(
+      'call_recordings',
+      where: 'created_at < ?',
+      whereArgs: [cutoffMs],
+      orderBy: 'created_at ASC',
+    );
+  }
+
+  /// Removes a single row from `call_recordings` by [id].
+  Future<int> deleteCallRecordingRow(int id) async {
+    final db = await database;
+    return db.delete('call_recordings', where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// Returns aggregated byte sizes and counts for voice & video call recordings.
+  Future<Map<String, int>> getCallRecordingsStorageBreakdown() async {
+    final db = await database;
+    final res = await db.rawQuery('''
+      SELECT
+        COALESCE(SUM(size_bytes), 0) AS totalBytes,
+        COALESCE(SUM(CASE WHEN LOWER(mode) = 'voice' THEN size_bytes ELSE 0 END), 0) AS voiceBytes,
+        COALESCE(SUM(CASE WHEN LOWER(mode) = 'video' THEN size_bytes ELSE 0 END), 0) AS videoBytes,
+        COUNT(*) AS totalCount,
+        COALESCE(SUM(CASE WHEN LOWER(mode) = 'voice' THEN 1 ELSE 0 END), 0) AS voiceCount,
+        COALESCE(SUM(CASE WHEN LOWER(mode) = 'video' THEN 1 ELSE 0 END), 0) AS videoCount
+      FROM call_recordings
+    ''');
+    final row = res.isNotEmpty ? res.first : const {};
+    return {
+      'totalBytes': (row['totalBytes'] as num? ?? 0).toInt(),
+      'voiceBytes': (row['voiceBytes'] as num? ?? 0).toInt(),
+      'videoBytes': (row['videoBytes'] as num? ?? 0).toInt(),
+      'totalCount': (row['totalCount'] as num? ?? 0).toInt(),
+      'voiceCount': (row['voiceCount'] as num? ?? 0).toInt(),
+      'videoCount': (row['videoCount'] as num? ?? 0).toInt(),
+    };
+  }
+
+  // ══════════════════════════════════════════════════════════════════════
+  // STATS DASHBOARD
+  // ══════════════════════════════════════════════════════════════════════
+
+  /// Aggregates dashboard analytics for the Stats Dashboard screen.
+  ///
+  /// Returns a map containing:
+  /// - `summary`: overall KPI counts (`totalMessages`, `unreadMessages`,
+  ///   `totalContacts`, `mediaMessages`, `whatsappCount`, `instagramCount`,
+  ///   `callRecordingsCount`)
+  /// - `messagesPerDay`: list of daily buckets for the last [days] days,
+  ///   each containing `date`, `dayKey`, `total`, `whatsapp`, `instagram`, `other`
+  /// - `topContacts`: up to 10 most active `(sender, app)` conversations
+  /// - `hourlyDistribution`: 24-element list indexed by local hour `0..23`
+  Future<Map<String, dynamic>> getDashboardStats({
+    int days = 7,
+    String? appFilter,
+  }) async {
+    final db = await database;
+    final safeDays = days.clamp(1, 365);
+
+    String appCondition = '';
+    final List<Object?> appArgs = [];
+    if (appFilter != null && appFilter.trim().isNotEmpty) {
+      final lower = appFilter.trim().toLowerCase();
+      if (lower.contains('whatsapp')) {
+        appCondition = " AND LOWER(app) LIKE '%whatsapp%'";
+      } else if (lower.contains('instagram')) {
+        appCondition = " AND LOWER(app) LIKE '%instagram%'";
+      } else {
+        appCondition = ' AND app = ?';
+        appArgs.add(appFilter.trim());
+      }
+    }
+
+    // 1. Summary KPIs
+    final summaryRows = await db.rawQuery('''
+      SELECT
+        COUNT(*) AS totalMessages,
+        COALESCE(SUM(CASE WHEN isRead = 0 THEN 1 ELSE 0 END), 0) AS unreadMessages,
+        COUNT(DISTINCT sender) AS totalContacts,
+        COALESCE(SUM(CASE WHEN mediaPath IS NOT NULL AND mediaPath != '' THEN 1 ELSE 0 END), 0) AS mediaMessages,
+        COALESCE(SUM(CASE WHEN LOWER(app) LIKE '%whatsapp%' THEN 1 ELSE 0 END), 0) AS whatsappCount,
+        COALESCE(SUM(CASE WHEN LOWER(app) LIKE '%instagram%' THEN 1 ELSE 0 END), 0) AS instagramCount
+      FROM messages
+      WHERE isDeleted = 0$appCondition
+    ''', appArgs);
+
+    int callRecordingsCount = 0;
+    try {
+      final callRows = await db.rawQuery(
+        'SELECT COUNT(*) AS cnt FROM call_recordings',
+      );
+      if (callRows.isNotEmpty) {
+        callRecordingsCount = (callRows.first['cnt'] as num? ?? 0).toInt();
+      }
+    } catch (_) {
+      // call_recordings may not exist on legacy fixtures
+    }
+
+    final summaryRow = summaryRows.isNotEmpty ? summaryRows.first : const {};
+    final summary = <String, int>{
+      'totalMessages': (summaryRow['totalMessages'] as num? ?? 0).toInt(),
+      'unreadMessages': (summaryRow['unreadMessages'] as num? ?? 0).toInt(),
+      'totalContacts': (summaryRow['totalContacts'] as num? ?? 0).toInt(),
+      'mediaMessages': (summaryRow['mediaMessages'] as num? ?? 0).toInt(),
+      'whatsappCount': (summaryRow['whatsappCount'] as num? ?? 0).toInt(),
+      'instagramCount': (summaryRow['instagramCount'] as num? ?? 0).toInt(),
+      'callRecordingsCount': callRecordingsCount,
+    };
+
+    // 2. Messages Per Day (calendar-aligned local days)
+    final now = DateTime.now();
+    final todayMidnight = DateTime(now.year, now.month, now.day);
+    final startDay = todayMidnight.subtract(Duration(days: safeDays - 1));
+    final cutoffMs = startDay.millisecondsSinceEpoch;
+
+    final dayBuckets = <String, Map<String, dynamic>>{};
+    final dayKeys = <String>[];
+    for (int i = 0; i < safeDays; i++) {
+      final d = startDay.add(Duration(days: i));
+      final key =
+          '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+      dayKeys.add(key);
+      dayBuckets[key] = {
+        'date': d,
+        'dayKey': key,
+        'total': 0,
+        'whatsapp': 0,
+        'instagram': 0,
+        'other': 0,
+      };
+    }
+
+    final recentRows = await db.rawQuery(
+      '''
+      SELECT timestamp, app
+      FROM messages
+      WHERE isDeleted = 0 AND timestamp >= ?$appCondition
+      ORDER BY timestamp ASC
+      ''',
+      [cutoffMs, ...appArgs],
+    );
+
+    for (final row in recentRows) {
+      final ts = (row['timestamp'] as num? ?? 0).toInt();
+      if (ts <= 0) continue;
+      final dt = DateTime.fromMillisecondsSinceEpoch(ts);
+      final key =
+          '${dt.year.toString().padLeft(4, '0')}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+      final bucket = dayBuckets[key];
+      if (bucket == null) continue;
+
+      bucket['total'] = (bucket['total'] as int) + 1;
+      final appLower = (row['app'] as String? ?? '').toLowerCase();
+      if (appLower.contains('whatsapp')) {
+        bucket['whatsapp'] = (bucket['whatsapp'] as int) + 1;
+      } else if (appLower.contains('instagram')) {
+        bucket['instagram'] = (bucket['instagram'] as int) + 1;
+      } else {
+        bucket['other'] = (bucket['other'] as int) + 1;
+      }
+    }
+
+    final messagesPerDay = dayKeys.map((k) => dayBuckets[k]!).toList();
+
+    // 3. Top Contacts (up to 10 conversations)
+    final topContactRows = await db.rawQuery('''
+      SELECT
+        sender,
+        app,
+        COUNT(*) AS messageCount,
+        COALESCE(SUM(CASE WHEN isRead = 0 THEN 1 ELSE 0 END), 0) AS unreadCount,
+        COALESCE(SUM(CASE WHEN mediaPath IS NOT NULL AND mediaPath != '' THEN 1 ELSE 0 END), 0) AS mediaCount,
+        MAX(timestamp) AS lastTimestamp,
+        MAX(isGroupChat) AS isGroupChat,
+        (SELECT m2.avatarPath FROM messages m2
+         WHERE m2.sender = messages.sender AND m2.app = messages.app
+           AND m2.isDeleted = 0 AND m2.avatarPath IS NOT NULL AND m2.avatarPath != ''
+         ORDER BY m2.timestamp DESC LIMIT 1) AS avatarPath
+      FROM messages
+      WHERE isDeleted = 0$appCondition
+      GROUP BY sender, app
+      ORDER BY messageCount DESC, lastTimestamp DESC
+      LIMIT 10
+    ''', appArgs);
+
+    final topContacts = topContactRows
+        .map(
+          (row) => <String, dynamic>{
+            'sender': (row['sender'] as String? ?? '').trim(),
+            'app': row['app'] as String? ?? '',
+            'messageCount': (row['messageCount'] as num? ?? 0).toInt(),
+            'unreadCount': (row['unreadCount'] as num? ?? 0).toInt(),
+            'mediaCount': (row['mediaCount'] as num? ?? 0).toInt(),
+            'lastTimestamp': (row['lastTimestamp'] as num? ?? 0).toInt(),
+            'isGroupChat': (row['isGroupChat'] as num? ?? 0).toInt() == 1,
+            'avatarPath': row['avatarPath'] as String?,
+          },
+        )
+        .toList();
+
+    // 4. Peak Activity by Hour of Day (0..23 local time)
+    final hourlyDistribution = List<int>.filled(24, 0);
+    final allTimestampRows = await db.rawQuery(
+      '''
+      SELECT timestamp
+      FROM messages
+      WHERE isDeleted = 0$appCondition
+      ''',
+      appArgs,
+    );
+    for (final row in allTimestampRows) {
+      final ts = (row['timestamp'] as num? ?? 0).toInt();
+      if (ts <= 0) continue;
+      final hour = DateTime.fromMillisecondsSinceEpoch(ts).hour;
+      if (hour >= 0 && hour < 24) {
+        hourlyDistribution[hour]++;
+      }
+    }
+
+    return {
+      'summary': summary,
+      'messagesPerDay': messagesPerDay,
+      'topContacts': topContacts,
+      'hourlyDistribution': hourlyDistribution,
+    };
   }
 }

@@ -154,7 +154,9 @@ class _CallRecorderScreenState extends State<CallRecorderScreen>
               ],
               const SizedBox(height: 22),
               _buildBigStartStopSection(),
-              const SizedBox(height: 24),
+              const SizedBox(height: 22),
+              CallStorageMeterCard(controller: _controller),
+              const SizedBox(height: 20),
               _buildRecentRecordingsSection(),
             ],
           );
@@ -723,11 +725,84 @@ class _CallRecorderScreenState extends State<CallRecorderScreen>
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
-                subtitle: Text(
-                  '${formatRecordingDate(rec.createdAt)} • ${formatRecordingDuration(rec.duration)} • ${formatRecordingBytes(rec.sizeBytes)}',
-                  style: TextStyle(fontSize: 11.5, color: Colors.grey.shade400),
+                subtitle: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${formatRecordingDate(rec.createdAt)} • ${formatRecordingDuration(rec.duration)} • ${formatRecordingBytes(rec.sizeBytes)}',
+                      style: TextStyle(fontSize: 11.5, color: Colors.grey.shade400),
+                    ),
+                    if (rec.hasNote) ...[
+                      const SizedBox(height: 2),
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.sticky_note_2_outlined,
+                            size: 12,
+                            color: Colors.amberAccent,
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              rec.note!,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                color: Colors.amber.shade200,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
                 ),
-                trailing: const Icon(Icons.chevron_right, size: 18),
+                trailing: PopupMenuButton<String>(
+                  padding: EdgeInsets.zero,
+                  onSelected: (action) {
+                    switch (action) {
+                      case 'rename':
+                        showRenameCallRecordingDialog(context, _controller, rec);
+                        break;
+                      case 'note':
+                        showEditCallNoteDialog(context, _controller, rec);
+                        break;
+                      case 'open':
+                        _openRecordingsScreen();
+                        break;
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    const PopupMenuItem(
+                      value: 'rename',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.drive_file_rename_outline),
+                        title: Text('Rename'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'note',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.sticky_note_2_outlined),
+                        title: Text(rec.hasNote ? 'Edit Note' : 'Add Note'),
+                      ),
+                    ),
+                    const PopupMenuItem(
+                      value: 'open',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.folder_open),
+                        title: Text('View All Recordings'),
+                      ),
+                    ),
+                  ],
+                ),
                 onTap: _openRecordingsScreen,
               ),
             ),

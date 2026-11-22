@@ -102,6 +102,9 @@ class CallRecording {
   final DateTime createdAt;
   final bool isPartial;
   final bool backupSynced;
+  final String? note;
+  final bool isTrashed;
+  final DateTime? trashedAt;
 
   const CallRecording({
     required this.id,
@@ -117,9 +120,42 @@ class CallRecording {
     required this.createdAt,
     this.isPartial = false,
     this.backupSynced = false,
+    this.note,
+    this.isTrashed = false,
+    this.trashedAt,
   });
 
   Duration get duration => Duration(milliseconds: durationMs);
+  bool get hasNote => note != null && note!.trim().isNotEmpty;
+
+  CallRecording copyWith({
+    String? displayName,
+    String? filePath,
+    String? note,
+    bool clearNote = false,
+    bool? isTrashed,
+    DateTime? trashedAt,
+    bool clearTrashedAt = false,
+  }) {
+    return CallRecording(
+      id: id,
+      mediaStoreId: mediaStoreId,
+      mediaUri: mediaUri,
+      filePath: filePath ?? this.filePath,
+      displayName: displayName ?? this.displayName,
+      mode: mode,
+      audioSource: audioSource,
+      mimeType: mimeType,
+      durationMs: durationMs,
+      sizeBytes: sizeBytes,
+      createdAt: createdAt,
+      isPartial: isPartial,
+      backupSynced: backupSynced,
+      note: clearNote ? null : (note ?? this.note),
+      isTrashed: isTrashed ?? this.isTrashed,
+      trashedAt: clearTrashedAt ? null : (trashedAt ?? this.trashedAt),
+    );
+  }
 
   /// Parses recording metadata from either the Kotlin MethodChannel map
   /// (camelCase keys) or a direct `sqflite` row map (snake_case keys).
@@ -134,6 +170,14 @@ class CallRecording {
 
     final rawSynced = map['backupSynced'] ?? map['backup_synced'] ?? false;
     final backupSynced = rawSynced == true || rawSynced == 1;
+
+    final rawTrashed = map['isTrashed'] ?? map['is_trashed'] ?? false;
+    final isTrashed = rawTrashed == true || rawTrashed == 1;
+
+    final rawTrashedAt = map['trashedAtMs'] ?? map['trashed_at'];
+    final trashedAtMs = rawTrashedAt is num
+        ? rawTrashedAt.toInt()
+        : int.tryParse(rawTrashedAt?.toString() ?? '');
 
     return CallRecording(
       id: (map['id'] as num? ?? 0).toInt(),
@@ -155,6 +199,11 @@ class CallRecording {
       createdAt: DateTime.fromMillisecondsSinceEpoch(createdAtMs),
       isPartial: isPartial,
       backupSynced: backupSynced,
+      note: (map['note'] ?? map['notes'])?.toString(),
+      isTrashed: isTrashed,
+      trashedAt: (trashedAtMs != null && trashedAtMs > 0)
+          ? DateTime.fromMillisecondsSinceEpoch(trashedAtMs)
+          : null,
     );
   }
 }

@@ -64,6 +64,85 @@ class MainActivity : FlutterFragmentActivity() {
                 mainLooperHandler.postDelayed(runnable, 500L)
             }
         }
+
+        private const val ALERT_CHANNEL_ID = "silentsave_keyword_alerts"
+
+        /**
+         * Displays a high-priority local notification when an incoming message
+         * matches a user-defined keyword or contact alert rule.
+         */
+        fun showKeywordAlertNotification(
+            context: Context,
+            rulePattern: String,
+            matchType: String,
+            sender: String,
+            senderName: String,
+            message: String,
+            app: String
+        ) {
+            try {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    androidx.core.content.ContextCompat.checkSelfPermission(
+                        context,
+                        android.Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    return
+                }
+
+                val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val channel = android.app.NotificationChannel(
+                        ALERT_CHANNEL_ID,
+                        "Keyword & Contact Alerts",
+                        android.app.NotificationManager.IMPORTANCE_HIGH
+                    ).apply {
+                        description = "Notifies when watched keywords or contacts appear in messages"
+                    }
+                    manager.createNotificationChannel(channel)
+                }
+
+                val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val contentIntent = if (launchIntent != null) {
+                    android.app.PendingIntent.getActivity(
+                        context,
+                        1042,
+                        launchIntent,
+                        android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
+                    )
+                } else null
+
+                val who = if (senderName.isNotBlank() && senderName != sender) "$senderName ($sender)" else sender
+                val appLabel = when {
+                    app.contains("whatsapp", ignoreCase = true) -> "WhatsApp"
+                    app.contains("instagram", ignoreCase = true) -> "Instagram"
+                    else -> "SilentSave"
+                }
+                val title = if (matchType == "contact") {
+                    "Contact Alert: $who ($appLabel)"
+                } else {
+                    "Keyword Alert \"$rulePattern\" • $appLabel"
+                }
+                val body = "$who: $message"
+
+                val notif = androidx.core.app.NotificationCompat.Builder(context, ALERT_CHANNEL_ID)
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(androidx.core.app.NotificationCompat.BigTextStyle().bigText(body))
+                    .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
+                    .setAutoCancel(true)
+                    .apply { if (contentIntent != null) setContentIntent(contentIntent) }
+                    .build()
+
+                val notifId = ((System.currentTimeMillis() and 0x7FFFFFFFL).toInt()).coerceAtLeast(10000)
+                manager.notify(notifId, notif)
+            } catch (e: Exception) {
+                Log.w(TAG, "showKeywordAlertNotification error: ${e.message}")
+            }
+        }
     }
 
     // Holds the pending Flutter result for the SAF permission request.
@@ -415,6 +494,18 @@ class MainActivity : FlutterFragmentActivity() {
                         this, android.Manifest.permission.RECORD_AUDIO
                     ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                     result.success(granted)
+                }
+                "showKeywordAlertNotification" -> {
+                    showKeywordAlertNotification(
+                        context = applicationContext,
+                        rulePattern = call.argument<String>("rulePattern") ?: "",
+                        matchType = call.argument<String>("matchType") ?: "both",
+                        sender = call.argument<String>("sender") ?: "",
+                        senderName = call.argument<String>("senderName") ?: "",
+                        message = call.argument<String>("message") ?: "",
+                        app = call.argument<String>("app") ?: ""
+                    )
+                    result.success(true)
                 }
 
                 else -> { result.notImplemented() }

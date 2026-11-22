@@ -9,11 +9,13 @@ import 'package:path_provider/path_provider.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import 'package:share_plus/share_plus.dart';
 import '../models/message_model.dart';
+import '../services/chat_export_service.dart';
 import '../services/database_helper.dart';
 import '../services/notification_service.dart';
 import '../utils/text_sanitizer.dart';
 import '../widgets/full_screen_media_viewer.dart';
 import 'chat_info_screen.dart';
+import 'keyword_alerts_screen.dart';
 
 class ConversationScreen extends StatefulWidget {
   final String sender;
@@ -231,7 +233,8 @@ class _ConversationScreenState extends State<ConversationScreen>
             (a, b) => a.toLowerCase().compareTo(b.toLowerCase()),
           );
         } else {
-          _hasMore = widget.initialMessageId == null && messages.length >= _pageSize;
+          _hasMore =
+              widget.initialMessageId == null && messages.length >= _pageSize;
           _hasFetchedAllMessagesForSearch = widget.initialMessageId != null;
           allGroupSenders = messages
               .map((m) => m.senderName ?? m.sender)
@@ -326,7 +329,9 @@ class _ConversationScreenState extends State<ConversationScreen>
       widget.sender,
     );
     final savedMessages = messages
-        .where((message) => message.isSaved == true && message.isDeleted != true)
+        .where(
+          (message) => message.isSaved == true && message.isDeleted != true,
+        )
         .toList();
     if (savedMessages.isEmpty || !mounted) return;
 
@@ -485,14 +490,22 @@ class _ConversationScreenState extends State<ConversationScreen>
       }).toList();
     }
 
-    // Deduplicate — include mediaPath in key so a "📷 Photo" message with a
-    // captured image is not merged with one that has no image.
-    final seen = <String>{};
+    // Deduplicate within the same ±2-second capture window used by native and
+    // Flutter database inserts. Include media and sender so distinct message
+    // variants are not merged.
+    final seenTimestamps = <String, List<int>>{};
     activeMessages = activeMessages.where((msg) {
+      final timestamp = msg.timestamp.millisecondsSinceEpoch;
       final key =
-          '${msg.message}||${msg.timestamp.millisecondsSinceEpoch}||${msg.mediaPath ?? ''}';
-      if (seen.contains(key)) return false;
-      seen.add(key);
+          '${msg.message}||${msg.mediaPath ?? ''}||${msg.senderName ?? msg.sender}';
+      final timestamps = seenTimestamps[key] ?? <int>[];
+      if (timestamps.any(
+        (seenTimestamp) => (seenTimestamp - timestamp).abs() <= 2000,
+      )) {
+        return false;
+      }
+      timestamps.add(timestamp);
+      seenTimestamps[key] = timestamps;
       return true;
     }).toList();
 
@@ -675,13 +688,11 @@ class _ConversationScreenState extends State<ConversationScreen>
                 )
                 .toList();
             filteredMembers.sort((a, b) {
-              final countComparison = _getMemberCount(a).compareTo(
-                _getMemberCount(b),
-              );
+              final countComparison = _getMemberCount(
+                a,
+              ).compareTo(_getMemberCount(b));
               if (countComparison != 0) {
-                return sortByMostMessages
-                    ? -countComparison
-                    : countComparison;
+                return sortByMostMessages ? -countComparison : countComparison;
               }
               return a.toLowerCase().compareTo(b.toLowerCase());
             });
@@ -861,7 +872,8 @@ class _ConversationScreenState extends State<ConversationScreen>
                                                   style: TextStyle(
                                                     color: Colors.grey.shade400,
                                                     fontSize: 14,
-                                                    fontWeight: FontWeight.normal,
+                                                    fontWeight:
+                                                        FontWeight.normal,
                                                   ),
                                                 ),
                                             ],
@@ -888,12 +900,12 @@ class _ConversationScreenState extends State<ConversationScreen>
                                             MaterialPageRoute(
                                               builder: (context) =>
                                                   ChatInfoScreen(
-                                                sender: widget.sender,
-                                                app: widget.app,
-                                                avatarPath: _avatarPath,
-                                                isGroupChat: _isGroupChat,
-                                                initialSenderFilter: member,
-                                              ),
+                                                    sender: widget.sender,
+                                                    app: widget.app,
+                                                    avatarPath: _avatarPath,
+                                                    isGroupChat: _isGroupChat,
+                                                    initialSenderFilter: member,
+                                                  ),
                                             ),
                                           );
                                           _handleChatInfoResult(result);
@@ -1228,6 +1240,144 @@ class _ConversationScreenState extends State<ConversationScreen>
     _exitSelectionMode();
   }
 
+  Future<void> _showExportDialog() async {
+    bool asPdf = true;
+    bool includeMedia = true;
+    bool isExporting = false;
+    final messenger = ScaffoldMessenger.of(context);
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return PopScope(
+              canPop: !isExporting,
+              child: AlertDialog(
+                title: const Text('Export Chat'),
+                content: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'Choose export format for "${widget.sender}":',
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                    const SizedBox(height: 12),
+                    SegmentedButton<bool>(
+                      segments: const [
+                        ButtonSegment<bool>(
+                          value: true,
+                          label: Text('PDF'),
+                          icon: Icon(Icons.picture_as_pdf_outlined),
+                        ),
+                        ButtonSegment<bool>(
+                          value: false,
+                          label: Text('TXT'),
+                          icon: Icon(Icons.description_outlined),
+                        ),
+                      ],
+                      selected: {asPdf},
+                      onSelectionChanged: isExporting
+                          ? null
+                          : (selection) {
+                              setDialogState(() {
+                                asPdf = selection.first;
+                              });
+                            },
+                    ),
+                    const SizedBox(height: 12),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Include media files'),
+                      subtitle: Text(
+                        asPdf
+                            ? 'Embed photos and video previews directly inside the PDF'
+                            : 'Share saved media attachments right after the TXT file',
+                      ),
+                      value: includeMedia,
+                      onChanged: isExporting
+                          ? null
+                          : (value) {
+                              setDialogState(() {
+                                includeMedia = value;
+                              });
+                            },
+                    ),
+                    if (_isGroupChat && _selectedSenders.isNotEmpty)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          'Filtered to ${_selectedSenders.length} selected member(s).',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                  ],
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: isExporting
+                        ? null
+                        : () => Navigator.of(dialogContext).pop(),
+                    child: const Text('Cancel'),
+                  ),
+                  FilledButton(
+                    onPressed: isExporting
+                        ? null
+                        : () async {
+                            setDialogState(() => isExporting = true);
+                            try {
+                              final sharedCount = await ChatExportService
+                                  .instance
+                                  .exportAndShareChat(
+                                    context: dialogContext,
+                                    sender: widget.sender,
+                                    app: widget.app,
+                                    asPdf: asPdf,
+                                    includeMedia: includeMedia,
+                                    isGroupChat: _isGroupChat,
+                                    senderFilter: _selectedSenders.isEmpty
+                                        ? null
+                                        : _selectedSenders,
+                                  );
+                              if (dialogContext.mounted) {
+                                Navigator.of(dialogContext).pop();
+                              }
+                              if (!mounted) return;
+                              messenger.showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    'Exported ${asPdf ? 'PDF' : 'TXT'} ($sharedCount file${sharedCount == 1 ? '' : 's'})',
+                                  ),
+                                ),
+                              );
+                            } catch (e) {
+                              if (dialogContext.mounted) {
+                                setDialogState(() => isExporting = false);
+                              }
+                              if (!mounted) return;
+                              messenger.showSnackBar(
+                                SnackBar(content: Text('Export failed: $e')),
+                              );
+                            }
+                          },
+                    child: isExporting
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text('Export & Share'),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -1422,6 +1572,44 @@ class _ConversationScreenState extends State<ConversationScreen>
                       }
                     });
                   },
+                ),
+                PopupMenuButton<String>(
+                  icon: const Icon(Icons.more_vert),
+                  onSelected: (value) {
+                    if (value == 'export') {
+                      _showExportDialog();
+                    } else if (value == 'alerts') {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => KeywordAlertsScreen(
+                            initialPattern: widget.sender,
+                            initialMatchType: 'contact',
+                          ),
+                        ),
+                      );
+                    }
+                  },
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      value: 'export',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.ios_share),
+                        title: Text('Export Chat (TXT / PDF)'),
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'alerts',
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.notifications_active_outlined),
+                        title: Text('Keyword / Contact Alerts'),
+                      ),
+                    ),
+                  ],
                 ),
               ],
       ),
@@ -1687,7 +1875,12 @@ class _ConversationScreenState extends State<ConversationScreen>
                   horizontal: 16,
                   vertical: 8,
                 ),
-                child: isMedia && !hasImage && !_isAudioMessage(message, message.mediaPath) && !_isVideoMessage(message, message.mediaPath) && !_isDocumentMessage(message, message.mediaPath)
+                child:
+                    isMedia &&
+                        !hasImage &&
+                        !_isAudioMessage(message, message.mediaPath) &&
+                        !_isVideoMessage(message, message.mediaPath) &&
+                        !_isDocumentMessage(message, message.mediaPath)
                     ? Row(
                         children: [
                           Icon(
@@ -1916,7 +2109,11 @@ class _ConversationScreenState extends State<ConversationScreen>
 
               // ── Copy message text (when non-placeholder text exists or media has fallback text) ────
               if (_getFallbackDisplayText(message).trim().isNotEmpty &&
-                  (!isMedia || hasImage || _isAudioMessage(message, message.mediaPath) || _isVideoMessage(message, message.mediaPath) || _isDocumentMessage(message, message.mediaPath))) ...[
+                  (!isMedia ||
+                      hasImage ||
+                      _isAudioMessage(message, message.mediaPath) ||
+                      _isVideoMessage(message, message.mediaPath) ||
+                      _isDocumentMessage(message, message.mediaPath))) ...[
                 ListTile(
                   leading: const Icon(Icons.text_fields, color: Colors.white70),
                   title: const Text(
@@ -1924,7 +2121,9 @@ class _ConversationScreenState extends State<ConversationScreen>
                     style: TextStyle(color: Colors.white),
                   ),
                   onTap: () {
-                    Clipboard.setData(ClipboardData(text: _getFallbackDisplayText(message)));
+                    Clipboard.setData(
+                      ClipboardData(text: _getFallbackDisplayText(message)),
+                    );
                     Navigator.pop(ctx);
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
@@ -1993,17 +2192,23 @@ class _ConversationScreenState extends State<ConversationScreen>
     while (true) {
       final index = lowerText.indexOf(queryStr, start);
       if (index == -1) {
-        spans.add(TextSpan(text: wellFormedText.substring(start).toWellFormed()));
+        spans.add(
+          TextSpan(text: wellFormedText.substring(start).toWellFormed()),
+        );
         break;
       }
 
       if (index > start) {
-        spans.add(TextSpan(text: wellFormedText.substring(start, index).toWellFormed()));
+        spans.add(
+          TextSpan(text: wellFormedText.substring(start, index).toWellFormed()),
+        );
       }
 
       spans.add(
         TextSpan(
-          text: wellFormedText.substring(index, index + queryStr.length).toWellFormed(),
+          text: wellFormedText
+              .substring(index, index + queryStr.length)
+              .toWellFormed(),
           style: TextStyle(
             backgroundColor: isCurrentMatch
                 ? Colors.orange
@@ -2213,10 +2418,18 @@ class _ConversationScreenState extends State<ConversationScreen>
     final ext = (path != null && path.contains('.'))
         ? path.toLowerCase().split('.').last
         : '';
-    final isAudioExt = ['mp3', 'm4a', 'wav', 'ogg', 'opus', 'aac'].contains(ext);
+    final isAudioExt = [
+      'mp3',
+      'm4a',
+      'wav',
+      'ogg',
+      'opus',
+      'aac',
+    ].contains(ext);
 
     // Audio placeholders: WhatsApp notifications for audio/voice notes
-    final isAudioPlaceholder = lower.startsWith('🎤') ||
+    final isAudioPlaceholder =
+        lower.startsWith('🎤') ||
         lower.startsWith('🎙') ||
         lower.startsWith('ptt-') ||
         lower.startsWith('aud-') ||
@@ -2225,12 +2438,17 @@ class _ConversationScreenState extends State<ConversationScreen>
         lower == 'voice message omitted' ||
         lower == 'audio message' ||
         lower == 'audio omitted' ||
-        RegExp(r'^[🎤🎙]\s*(?:voice|audio)?\s*(?:message|note)?(?:\s*\(\d+:\d+\))?$').hasMatch(lower) ||
-        RegExp(r'^voice\s+(?:message|note)(?:\s*\(\d+:\d+\))?$').hasMatch(lower) ||
+        RegExp(
+          r'^[🎤🎙]\s*(?:voice|audio)?\s*(?:message|note)?(?:\s*\(\d+:\d+\))?$',
+        ).hasMatch(lower) ||
+        RegExp(
+          r'^voice\s+(?:message|note)(?:\s*\(\d+:\d+\))?$',
+        ).hasMatch(lower) ||
         RegExp(r'^(?:voice|audio)\s*\(\d+:\d+\)$').hasMatch(lower);
 
     // Only return true if it is an explicit audio placeholder, or if it is an audio file and message is empty or placeholder
-    return isAudioPlaceholder || (isAudioExt && (lower.isEmpty || isAudioPlaceholder));
+    return isAudioPlaceholder ||
+        (isAudioExt && (lower.isEmpty || isAudioPlaceholder));
   }
 
   bool _isVideoMessage(MessageModel message, [String? mediaPath]) {
@@ -2250,7 +2468,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     final isVideoExt = ['mp4', 'mov', 'avi', 'mkv', '3gp'].contains(ext);
 
     // Video placeholders: WhatsApp notifications for videos
-    final isVideoPlaceholder = lower.startsWith('🎥') ||
+    final isVideoPlaceholder =
+        lower.startsWith('🎥') ||
         lower.startsWith('📹') ||
         lower.startsWith('vid-') ||
         lower == 'video message' ||
@@ -2259,7 +2478,8 @@ class _ConversationScreenState extends State<ConversationScreen>
         RegExp(r'^video\s*\(\d+:\d+\)$').hasMatch(lower);
 
     // Only return true if it is an explicit video placeholder, or if it is a video file and message is empty or placeholder
-    return isVideoPlaceholder || (isVideoExt && (lower.isEmpty || isVideoPlaceholder));
+    return isVideoPlaceholder ||
+        (isVideoExt && (lower.isEmpty || isVideoPlaceholder));
   }
 
   bool _isDocumentMessage(MessageModel message, [String? mediaPath]) {
@@ -2291,13 +2511,15 @@ class _ConversationScreenState extends State<ConversationScreen>
       'apk',
     ].contains(ext);
 
-    final isDocPlaceholder = lower.startsWith('📄') ||
+    final isDocPlaceholder =
+        lower.startsWith('📄') ||
         lower.startsWith('📎') ||
         lower.startsWith('doc-') ||
         lower == 'document omitted' ||
         RegExp(r'\.(pdf|docx?|xlsx?|pptx?|txt|zip|rar|csv)$').hasMatch(lower);
 
-    return isDocPlaceholder || (isDocExt && (lower.isEmpty || isDocPlaceholder));
+    return isDocPlaceholder ||
+        (isDocExt && (lower.isEmpty || isDocPlaceholder));
   }
 
   String _formatVoiceNoteFallbackText(String rawMessage) {
@@ -2382,7 +2604,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     final msgSender = message.sender.trim().toLowerCase();
     final currentChat = widget.sender.trim().toLowerCase();
     final msgSenderName = (message.senderName ?? '').trim().toLowerCase();
-    final isMatchingChat = msgSender == currentChat ||
+    final isMatchingChat =
+        msgSender == currentChat ||
         (msgSenderName.isNotEmpty && msgSenderName == currentChat) ||
         (message.isGroupChat == true);
 
@@ -2398,7 +2621,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
 
     // ── Case 2: File exists on disk → render actual media ────────────────
-    final hasPhysicalFile = isWhatsApp &&
+    final hasPhysicalFile =
+        isWhatsApp &&
         isMatchingChat &&
         mediaPath != null &&
         mediaPath.isNotEmpty &&
@@ -2849,12 +3073,14 @@ class _ConversationScreenState extends State<ConversationScreen>
       onTap: () async {
         final String text;
         if (isWhatsApp) {
-          final hasSaf = await NotificationService.instance.getSafPermissionStatus();
+          final hasSaf = await NotificationService.instance
+              .getSafPermissionStatus();
           text = hasSaf
               ? 'Media not found on device. It may have been deleted before downloading, or Auto-Download is disabled in WhatsApp.'
               : 'Full media capture coming — grant WhatsApp folder access in Settings.';
         } else {
-          text = 'Instagram media cannot be saved automatically as it is not downloaded to your device storage.';
+          text =
+              'Instagram media cannot be saved automatically as it is not downloaded to your device storage.';
         }
 
         if (!mounted) return;
@@ -2963,8 +3189,8 @@ class _ConversationScreenState extends State<ConversationScreen>
     final (icon, color, label) = isVideo
         ? (Icons.videocam_rounded, Colors.blue.shade300, 'Video')
         : isAudio
-            ? (Icons.mic_rounded, Colors.orange.shade300, 'Voice Note')
-            : (Icons.image_not_supported_rounded, Colors.grey.shade400, 'Photo');
+        ? (Icons.mic_rounded, Colors.orange.shade300, 'Voice Note')
+        : (Icons.image_not_supported_rounded, Colors.grey.shade400, 'Photo');
 
     return Container(
       width: double.infinity,
@@ -2993,7 +3219,6 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
   }
 
-
   Future<void> _openFullScreenImage(
     String path,
     String heroTag, {
@@ -3006,9 +3231,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     if (index == -1) index = 0;
 
     List<String> paths = allMedia.map((m) => m.mediaPath!).toList();
-    List<String> heroTags = allMedia
-        .map((m) => 'media_${m.id}')
-        .toList();
+    List<String> heroTags = allMedia.map((m) => 'media_${m.id}').toList();
 
     if (paths.isEmpty) {
       paths = [path];
@@ -3063,7 +3286,9 @@ class _ConversationScreenState extends State<ConversationScreen>
             lower.contains('ended'))) {
       return false;
     }
-    if (lower == 'voice call' || lower == 'video call' || lower == 'group call') {
+    if (lower == 'voice call' ||
+        lower == 'video call' ||
+        lower == 'group call') {
       return false;
     }
 
@@ -3102,12 +3327,18 @@ class _ConversationScreenState extends State<ConversationScreen>
     // If text starts with an emoji prefix, check what remains after stripping the emoji.
     // If the stripped text is empty or a generic label, it IS a generic label.
     // If there is other user text (e.g. "📷 Location: DHA SUFFA UNIVERSITY..."), it is a REAL CAPTION!
-    final strippedEmoji = lower.replaceFirst(RegExp(r'^[📷📹🎤🎵🎞🗺📍👤🎥🖼🎙]\s*'), '').trim();
+    final strippedEmoji = lower
+        .replaceFirst(RegExp(r'^[📷📹🎤🎵🎞🗺📍👤🎥🖼🎙]\s*'), '')
+        .trim();
     if (strippedEmoji != lower) {
       if (strippedEmoji.isEmpty || labels.contains(strippedEmoji)) return true;
       // Duration tag like "voice message (0:02)"
-      if (RegExp(r'^(?:voice|audio)?\s*(?:message|note)?(?:\s*\(\d+:\d+\))?$').hasMatch(strippedEmoji)) return true;
-      if (RegExp(r'^video(?:\s*\(\d+:\d+\))?$').hasMatch(strippedEmoji)) return true;
+      if (RegExp(
+        r'^(?:voice|audio)?\s*(?:message|note)?(?:\s*\(\d+:\d+\))?$',
+      ).hasMatch(strippedEmoji))
+        return true;
+      if (RegExp(r'^video(?:\s*\(\d+:\d+\))?$').hasMatch(strippedEmoji))
+        return true;
       return false; // Contains a real caption or user message text!
     }
 
@@ -3144,8 +3375,11 @@ class _ConversationScreenState extends State<ConversationScreen>
     if (colonIdx > 0 && colonIdx < lower.length - 1) {
       final afterColon = lower.substring(colonIdx + 1).trim();
       if (labels.contains(afterColon)) return true;
-      final strippedAfterColon = afterColon.replaceFirst(RegExp(r'^[📷📹🎤🎵🎞🗺📍👤🎥🖼🎙]\s*'), '').trim();
-      if (strippedAfterColon != afterColon && (strippedAfterColon.isEmpty || labels.contains(strippedAfterColon))) {
+      final strippedAfterColon = afterColon
+          .replaceFirst(RegExp(r'^[📷📹🎤🎵🎞🗺📍👤🎥🖼🎙]\s*'), '')
+          .trim();
+      if (strippedAfterColon != afterColon &&
+          (strippedAfterColon.isEmpty || labels.contains(strippedAfterColon))) {
         return true;
       }
     }
@@ -3161,7 +3395,9 @@ class _ConversationScreenState extends State<ConversationScreen>
     }
     if (caption.startsWith('📷') || caption.startsWith('🖼')) {
       final cleaned = caption.replaceFirst(RegExp(r'^[📷🖼]\s*'), '').trim();
-      if (cleaned.isNotEmpty && cleaned.toLowerCase() != 'photo' && cleaned.toLowerCase() != 'image') {
+      if (cleaned.isNotEmpty &&
+          cleaned.toLowerCase() != 'photo' &&
+          cleaned.toLowerCase() != 'image') {
         return cleaned;
       }
     }
@@ -3207,7 +3443,9 @@ class _ConversationScreenState extends State<ConversationScreen>
         label: 'Video',
       );
     }
-    if (lower.contains('sticker') || lower.contains('gif') || lower.startsWith('stk-')) {
+    if (lower.contains('sticker') ||
+        lower.contains('gif') ||
+        lower.startsWith('stk-')) {
       return _MediaTypeInfo(
         icon: Icons.emoji_emotions_rounded,
         color: Colors.amber.shade300,

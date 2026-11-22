@@ -204,7 +204,10 @@ class NativeDatabaseHelper private constructor(context: Context) {
                     size_bytes INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL,
                     is_partial INTEGER NOT NULL DEFAULT 0,
-                    backup_synced INTEGER NOT NULL DEFAULT 0
+                    backup_synced INTEGER NOT NULL DEFAULT 0,
+                    note TEXT,
+                    is_trashed INTEGER NOT NULL DEFAULT 0,
+                    trashed_at INTEGER
                 )
             """.trimIndent())
             db.execSQL("""
@@ -297,6 +300,30 @@ class NativeDatabaseHelper private constructor(context: Context) {
                         Log.d(TAG, "Column $name add skipped: ${e.message}")
                     }
                 }
+            }
+
+            // Also ensure call_recordings has the note column
+            val callCols = mutableSetOf<String>()
+            safeDb().rawQuery("PRAGMA table_info(call_recordings)", null).use { cCur ->
+                val nameIdx = cCur.getColumnIndex("name")
+                while (cCur.moveToNext()) {
+                    if (nameIdx >= 0) callCols.add(cCur.getString(nameIdx))
+                }
+            }
+            if (!callCols.contains("note")) {
+                try {
+                    safeDb().execSQL("ALTER TABLE call_recordings ADD COLUMN note TEXT")
+                } catch (_: Exception) {}
+            }
+            if (!callCols.contains("is_trashed")) {
+                try {
+                    safeDb().execSQL("ALTER TABLE call_recordings ADD COLUMN is_trashed INTEGER NOT NULL DEFAULT 0")
+                } catch (_: Exception) {}
+            }
+            if (!callCols.contains("trashed_at")) {
+                try {
+                    safeDb().execSQL("ALTER TABLE call_recordings ADD COLUMN trashed_at INTEGER")
+                } catch (_: Exception) {}
             }
         } catch (e: Exception) {
             Log.e(TAG, "ensureColumns error: ${e.message}")
@@ -1586,10 +1613,13 @@ class NativeDatabaseHelper private constructor(context: Context) {
             var existingAudioSource: String? = null
             var existingIsPartial = 0
             var existingBackupSynced = 0
+            var existingNote: String? = null
+            var existingIsTrashed = 0
+            var existingTrashedAt: Long? = null
 
             database.query(
                 "call_recordings",
-                arrayOf("id", "audio_source", "is_partial", "backup_synced"),
+                arrayOf("id", "audio_source", "is_partial", "backup_synced", "note", "is_trashed", "trashed_at"),
                 "media_uri = ?",
                 arrayOf(entity.mediaUri),
                 null, null, null, "1"
@@ -1599,6 +1629,9 @@ class NativeDatabaseHelper private constructor(context: Context) {
                     existingAudioSource = cur.getString(1)
                     existingIsPartial = cur.getInt(2)
                     existingBackupSynced = cur.getInt(3)
+                    existingNote = cur.getString(4)
+                    existingIsTrashed = cur.getInt(5)
+                    existingTrashedAt = if (cur.isNull(6)) null else cur.getLong(6)
                 }
             }
 
@@ -1617,6 +1650,21 @@ class NativeDatabaseHelper private constructor(context: Context) {
             } else {
                 if (entity.backupSynced) 1 else 0
             }
+            val finalNote = if (preserveExistingMetadata && existingId != null) {
+                existingNote
+            } else {
+                entity.note ?: existingNote
+            }
+            val finalIsTrashed = if (preserveExistingMetadata && existingId != null) {
+                existingIsTrashed
+            } else {
+                if (entity.isTrashed) 1 else 0
+            }
+            val finalTrashedAt = if (preserveExistingMetadata && existingId != null) {
+                existingTrashedAt
+            } else {
+                entity.trashedAtMs ?: existingTrashedAt
+            }
 
             val values = ContentValues().apply {
                 if (entity.mediaStoreId != null) put("media_store_id", entity.mediaStoreId)
@@ -1631,6 +1679,9 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 put("created_at", entity.createdAtMs)
                 put("is_partial", finalIsPartial)
                 put("backup_synced", finalBackupSynced)
+                if (finalNote != null) put("note", finalNote)
+                put("is_trashed", finalIsTrashed)
+                if (finalTrashedAt != null) put("trashed_at", finalTrashedAt)
             }
 
             val finalId = if (existingId != null) {
@@ -1654,7 +1705,10 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 id = if (finalId > 0) finalId else entity.id,
                 audioSource = com.silentsave.silentsave.callrecorder.AudioSourceOption.fromWire(finalAudioSource),
                 isPartial = finalIsPartial == 1,
-                backupSynced = finalBackupSynced == 1
+                backupSynced = finalBackupSynced == 1,
+                note = finalNote,
+                isTrashed = finalIsTrashed == 1,
+                trashedAtMs = finalTrashedAt
             )
         } catch (e: Exception) {
             Log.e(TAG, "upsertCallRecording error: ${e.message}")
@@ -1672,7 +1726,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
             database.query(
                 "call_recordings",
                 null,
-                null,
+                "COALESCE(is_trashed, 0) = 0",
                 null,
                 null,
                 null,
@@ -1780,6 +1834,9 @@ class NativeDatabaseHelper private constructor(context: Context) {
     ): com.silentsave.silentsave.callrecorder.CallRecordingEntity {
         val msIdIdx = cur.getColumnIndexOrThrow("media_store_id")
         val pathIdx = cur.getColumnIndexOrThrow("file_path")
+        val noteIdx = cur.getColumnIndex("note")
+        val trashedIdx = cur.getColumnIndex("is_trashed")
+        val trashedAtIdx = cur.getColumnIndex("trashed_at")
         return com.silentsave.silentsave.callrecorder.CallRecordingEntity(
             id = cur.getLong(cur.getColumnIndexOrThrow("id")),
             mediaStoreId = if (cur.isNull(msIdIdx)) null else cur.getLong(msIdIdx),
@@ -1797,7 +1854,10 @@ class NativeDatabaseHelper private constructor(context: Context) {
             sizeBytes = cur.getLong(cur.getColumnIndexOrThrow("size_bytes")),
             createdAtMs = cur.getLong(cur.getColumnIndexOrThrow("created_at")),
             isPartial = cur.getInt(cur.getColumnIndexOrThrow("is_partial")) == 1,
-            backupSynced = cur.getInt(cur.getColumnIndexOrThrow("backup_synced")) == 1
+            backupSynced = cur.getInt(cur.getColumnIndexOrThrow("backup_synced")) == 1,
+            note = if (noteIdx < 0 || cur.isNull(noteIdx)) null else cur.getString(noteIdx),
+            isTrashed = trashedIdx >= 0 && !cur.isNull(trashedIdx) && cur.getInt(trashedIdx) == 1,
+            trashedAtMs = if (trashedAtIdx < 0 || cur.isNull(trashedAtIdx)) null else cur.getLong(trashedAtIdx)
         )
     }
 }

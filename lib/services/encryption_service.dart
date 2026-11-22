@@ -195,12 +195,26 @@ class EncryptionService {
     // Quick scan: if text contains spaces, newlines, or common non-base64 chars, it's plain text
     for (int i = 0; i < text.length; i++) {
       final c = text.codeUnitAt(i);
-      final isBase64 = (c >= 65 && c <= 90) ||  // A-Z
-                       (c >= 97 && c <= 122) || // a-z
-                       (c >= 48 && c <= 57) ||  // 0-9
-                       c == 43 || c == 47 || c == 61; // + / =
+      if (c == 61 /* '=' */) {
+        // Base64 padding '=' may only appear in the last 1-2 characters
+        if (i < text.length - 2) return false;
+        if (i == text.length - 2 && text.codeUnitAt(text.length - 1) != 61) {
+          return false;
+        }
+        continue;
+      }
+      final isBase64 = (c >= 65 && c <= 90) || // A-Z
+          (c >= 97 && c <= 122) || // a-z
+          (c >= 48 && c <= 57) || // 0-9
+          c == 43 ||
+          c == 47; // + /
       if (!isBase64) return false;
     }
+    final padding = text.endsWith('==')
+        ? 2
+        : (text.endsWith('=') ? 1 : 0);
+    final byteLen = (text.length ~/ 4) * 3 - padding;
+    if (byteLen <= 0 || byteLen % 16 != 0) return false;
     return true;
   }
 
@@ -228,6 +242,9 @@ class EncryptionService {
       }
 
       final encrypted = Encrypted.fromBase64(encryptedText);
+      if (encrypted.bytes.isEmpty || encrypted.bytes.length % 16 != 0) {
+        return encryptedText;
+      }
       final result = _encrypter!.decrypt(encrypted, iv: _iv);
       _decryptErrorCount = 0; // Reset on success
       return result;
