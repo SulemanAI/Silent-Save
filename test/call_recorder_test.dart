@@ -465,6 +465,112 @@ void main() {
       messenger.setMockMethodCallHandler(callRecChannel, null);
       messenger.setMockMethodCallHandler(callEventsChannel, null);
     });
+
+    test(
+      'CallRecordings Trash auto-purges recordings trashed more than 24 hours ago',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        const callRecChannel = MethodChannel('com.silentsave/call_recorder');
+        const callEventsChannel = MethodChannel('com.silentsave/call_recorder_events');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(callRecChannel, (MethodCall call) async {
+          switch (call.method) {
+            case 'isAccessibilityServiceEnabled':
+              return true;
+            case 'getRecordingState':
+              return {'status': 'idle', 'elapsedMs': 0};
+            case 'listRecordings':
+              return await DatabaseHelper.instance.getCallRecordings(
+                includeTrashed: true,
+              );
+            default:
+              return null;
+          }
+        });
+        messenger.setMockMethodCallHandler(callEventsChannel, (_) async => null);
+
+        final db = await DatabaseHelper.instance.database;
+        await db.delete('call_recordings');
+
+        final now = DateTime.now();
+        final expiredTrashTs =
+            now.subtract(const Duration(hours: 25)).millisecondsSinceEpoch;
+        final recentTrashTs =
+            now.subtract(const Duration(hours: 2)).millisecondsSinceEpoch;
+        final createdTs =
+            now.subtract(const Duration(days: 2)).millisecondsSinceEpoch;
+
+        final expiredTrashedId = await db.insert('call_recordings', {
+          'media_store_id': 501,
+          'media_uri': 'content://media/external_primary/audio/media/501',
+          'file_path': '',
+          'display_name': 'Expired_Trashed.m4a',
+          'mode': 'voice',
+          'audio_source': 'MIC',
+          'mime_type': 'audio/mp4',
+          'duration_ms': 12000,
+          'size_bytes': 64000,
+          'created_at': createdTs,
+          'is_partial': 0,
+          'backup_synced': 0,
+          'is_trashed': 1,
+          'trashed_at': expiredTrashTs,
+        });
+        final recentTrashedId = await db.insert('call_recordings', {
+          'media_store_id': 502,
+          'media_uri': 'content://media/external_primary/audio/media/502',
+          'file_path': '',
+          'display_name': 'Recent_Trashed.m4a',
+          'mode': 'voice',
+          'audio_source': 'MIC',
+          'mime_type': 'audio/mp4',
+          'duration_ms': 15000,
+          'size_bytes': 72000,
+          'created_at': createdTs,
+          'is_partial': 0,
+          'backup_synced': 0,
+          'is_trashed': 1,
+          'trashed_at': recentTrashTs,
+        });
+        final activeId = await db.insert('call_recordings', {
+          'media_store_id': 503,
+          'media_uri': 'content://media/external_primary/audio/media/503',
+          'file_path': '',
+          'display_name': 'Active_Call.m4a',
+          'mode': 'voice',
+          'audio_source': 'MIC',
+          'mime_type': 'audio/mp4',
+          'duration_ms': 18000,
+          'size_bytes': 84000,
+          'created_at': createdTs,
+          'is_partial': 0,
+          'backup_synced': 0,
+          'is_trashed': 0,
+          'trashed_at': null,
+        });
+
+        final controller = CallRecorderController();
+        await controller.initialize();
+
+        final trashed = await controller.getTrashedRecordings();
+        expect(trashed.length, 1);
+        expect(trashed.first.id, recentTrashedId);
+
+        final allRows = await DatabaseHelper.instance.getCallRecordings(
+          includeTrashed: true,
+        );
+        final allIds = allRows.map((r) => (r['id'] as num).toInt()).toSet();
+        expect(allIds.contains(expiredTrashedId), isFalse);
+        expect(allIds.contains(recentTrashedId), isTrue);
+        expect(allIds.contains(activeId), isTrue);
+
+        controller.dispose();
+        messenger.setMockMethodCallHandler(callRecChannel, null);
+        messenger.setMockMethodCallHandler(callEventsChannel, null);
+        await db.delete('call_recordings');
+      },
+    );
   });
 }
 

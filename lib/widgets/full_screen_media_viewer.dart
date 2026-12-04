@@ -5,6 +5,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
 import 'package:audioplayers/audioplayers.dart';
 import '../services/notification_service.dart';
+import 'zoomable_image.dart';
 
 
 class FullScreenMediaViewer extends StatefulWidget {
@@ -33,6 +34,7 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
   late List<String> _paths;
   late List<String> _heroTags;
   bool _isSaving = false;
+  bool _isPageScrollLocked = false;
 
   @override
   void initState() {
@@ -101,11 +103,7 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            message,
-            style: const TextStyle(color: Colors.white),
-          ),
-          backgroundColor: Colors.grey.shade800,
+          content: Text(message),
         ),
       );
     }
@@ -172,10 +170,13 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
       ),
       body: PageView.builder(
         controller: _pageController,
+        physics:
+            _isPageScrollLocked ? const NeverScrollableScrollPhysics() : null,
         itemCount: _paths.length,
         onPageChanged: (index) {
           setState(() {
             _currentIndex = index;
+            _isPageScrollLocked = false;
           });
         },
         itemBuilder: (context, index) {
@@ -184,6 +185,11 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
             heroTag: _heroTags[index],
             type: widget.type,
             isActive: _currentIndex == index,
+            onInteractionLockChanged: (locked) {
+              if (_isPageScrollLocked != locked) {
+                setState(() => _isPageScrollLocked = locked);
+              }
+            },
           );
         },
       ),
@@ -196,12 +202,14 @@ class _SingleMediaViewer extends StatefulWidget {
   final String heroTag;
   final String? type;
   final bool isActive;
+  final ValueChanged<bool>? onInteractionLockChanged;
 
   const _SingleMediaViewer({
     required this.path,
     required this.heroTag,
     required this.isActive,
     this.type,
+    this.onInteractionLockChanged,
   });
 
   @override
@@ -244,6 +252,7 @@ class _SingleMediaViewerState extends State<_SingleMediaViewer> {
     } else if (!widget.isActive && oldWidget.isActive) {
       _videoController?.pause();
       _audioPlayer?.pause();
+      _transformController.value = Matrix4.identity();
     }
   }
 
@@ -304,6 +313,32 @@ class _SingleMediaViewerState extends State<_SingleMediaViewer> {
 
   @override
   Widget build(BuildContext context) {
+    if (!_isVideo && !_isAudio) {
+      return ZoomableImage(
+        controller: _transformController,
+        minScale: 1.0,
+        maxScale: 5.0,
+        doubleTapScale: 2.5,
+        onInteractionLockChanged: widget.onInteractionLockChanged,
+        onSingleTap: () => Navigator.of(context).pop(),
+        child: Hero(
+          tag: widget.heroTag,
+          child: Image.file(
+            File(widget.path),
+            width: double.infinity,
+            height: double.infinity,
+            fit: BoxFit.contain,
+            filterQuality: FilterQuality.medium,
+            errorBuilder: (context, error, stackTrace) => const Icon(
+              Icons.broken_image,
+              color: Colors.white54,
+              size: 64,
+            ),
+          ),
+        ),
+      );
+    }
+
     return GestureDetector(
       onTap: () => Navigator.of(context).pop(),
       child: Center(
@@ -313,7 +348,7 @@ class _SingleMediaViewerState extends State<_SingleMediaViewer> {
             transformationController: _transformController,
             minScale: 0.5,
             maxScale: 6.0,
-            panEnabled: !_isAudio && !_isVideo,
+            panEnabled: false,
             child: _isVideo && _videoController != null && _videoController!.value.isInitialized
               ? Stack(
                   alignment: Alignment.center,
@@ -357,17 +392,7 @@ class _SingleMediaViewerState extends State<_SingleMediaViewer> {
                 )
               : _isAudio
                   ? _buildAudioPlayer()
-                  : _isVideo
-                      ? const Center(child: CircularProgressIndicator(color: Colors.white))
-                      : Image.file(
-                          File(widget.path),
-                          fit: BoxFit.contain,
-                          errorBuilder: (context, error, stackTrace) => const Icon(
-                            Icons.broken_image,
-                            color: Colors.white54,
-                            size: 64,
-                          ),
-                        ),
+                  : const Center(child: CircularProgressIndicator(color: Colors.white)),
           ),
         ),
       ),

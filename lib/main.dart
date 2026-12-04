@@ -62,6 +62,12 @@ class SilentSaveApp extends StatelessWidget {
         cardTheme: const CardThemeData(
           elevation: 2,
         ),
+        snackBarTheme: const SnackBarThemeData(
+          backgroundColor: Colors.white,
+          contentTextStyle: TextStyle(color: Colors.black87),
+          actionTextColor: Colors.deepPurple,
+          behavior: SnackBarBehavior.fixed,
+        ),
       ),
       home: const HomeScreen(),
     );

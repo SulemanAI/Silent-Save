@@ -83,6 +83,9 @@ void main() {
       expect(secondIdx, greaterThan(firstIdx));
       expect(content, contains('photo_1.jpg'));
       expect(content, contains('Alice'));
+      expect(content, contains('[22/Nov/26 10:00:00]'));
+      expect(content, contains('[22/Nov/26 10:05:00]'));
+      expect(content, isNot(contains('2026-11-22')));
     });
 
     test('generatePdfExport embeds valid JPEG XObject with dimensions', () async {
@@ -134,6 +137,8 @@ void main() {
       expect(pdfText, contains('/DCTDecode'));
       expect(pdfText, contains('/Width 2'));
       expect(pdfText, contains('/Height 2'));
+      expect(pdfText, contains('[22/Nov/26 14:30]'));
+      expect(pdfText, isNot(contains('2026-11-22')));
     });
 
     test(

@@ -111,6 +111,9 @@ class CallRecorderController extends ChangeNotifier {
     try {
       _lastPurgedCount = await _repository.purgeExpiredRecordings();
     } catch (_) {}
+    try {
+      await _repository.purgeExpiredTrash();
+    } catch (_) {}
 
     // Load cached SQLite rows immediately for instant UI, then reconcile MediaStore
     await _loadRecordingsInternal(syncWithMediaStore: false);
@@ -127,6 +130,9 @@ class CallRecorderController extends ChangeNotifier {
 
   /// Syncs state after app resume or settings return.
   Future<void> refreshStateAndSync() async {
+    try {
+      await _repository.purgeExpiredTrash();
+    } catch (_) {}
     try {
       _audioSource = await _repository.getPreferredAudioSource();
       _autoRecordEnabled = await _repository.getAutoRecordEnabled();

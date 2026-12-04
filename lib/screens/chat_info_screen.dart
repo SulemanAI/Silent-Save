@@ -203,7 +203,33 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
     return colors[hash % colors.length];
   }
 
-  Widget _buildMemberAvatar(String senderName, {double size = 32}) {
+  void _openAvatarViewer(String avatarPath, String heroTag) {
+    if (!File(avatarPath).existsSync()) return;
+    Navigator.of(context).push(
+      PageRouteBuilder(
+        opaque: false,
+        barrierColor: Colors.black.withValues(alpha: 0.92),
+        pageBuilder: (ctx, animation, _) {
+          return FadeTransition(
+            opacity: animation,
+            child: FullScreenMediaViewer(
+              paths: [avatarPath],
+              heroTags: [heroTag],
+              type: 'image',
+              reverseOrder: true,
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildMemberAvatar(
+    String senderName, {
+    double size = 32,
+    String? heroTag,
+    bool enableTapToView = true,
+  }) {
     final color = _getSenderColor(senderName);
 
     if (_avatarsDir != null) {
@@ -218,7 +244,7 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
       final avatarFile = File('$_avatarsDir/${appPrefix}_sender_$truncatedName.png');
 
       if (avatarFile.existsSync()) {
-        return Container(
+        final avatarContainer = Container(
           width: size,
           height: size,
           decoration: BoxDecoration(
@@ -229,6 +255,17 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
             ),
             border: Border.all(color: color.withValues(alpha: 0.6), width: 1.5),
           ),
+        );
+
+        if (!enableTapToView) return avatarContainer;
+
+        final effectiveHeroTag = heroTag ?? 'info_member_${senderName.hashCode}';
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _openAvatarViewer(avatarFile.path, effectiveHeroTag),
+          child: heroTag != null
+              ? Hero(tag: heroTag, child: avatarContainer)
+              : avatarContainer,
         );
       }
     }
@@ -330,9 +367,12 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      const Text(
-                        'Select Sender to Filter',
-                        style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
+                      const Expanded(
+                        child: Text(
+                          'Select Sender to Filter',
+                          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                       IconButton(
                         icon: const Icon(Icons.close, color: Colors.white70),
@@ -403,7 +443,11 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                               return ListTile(
                                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                                 tileColor: isSelected ? Colors.deepPurple.shade900.withValues(alpha: 0.6) : null,
-                                leading: _buildMemberAvatar(name, size: 36),
+                                leading: _buildMemberAvatar(
+                                  name,
+                                  size: 36,
+                                  heroTag: 'info_picker_avatar_$name',
+                                ),
                                 title: Text(name, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
                                 subtitle: Text('$count messages ($percent%)', style: TextStyle(color: Colors.grey.shade400, fontSize: 12)),
                                 trailing: isSelected
@@ -473,42 +517,53 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                   Center(
                     child: Column(
                       children: [
-                        Container(
-                          width: 84,
-                          height: 84,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            gradient: hasAvatar
+                        (() {
+                          final profileAvatar = Container(
+                            width: 84,
+                            height: 84,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              gradient: hasAvatar
+                                  ? null
+                                  : LinearGradient(
+                                      colors: _isGroup
+                                          ? [Colors.teal.shade500, Colors.cyan.shade600]
+                                          : [Colors.deepPurple.shade400, Colors.purple.shade600],
+                                    ),
+                              image: hasAvatar
+                                  ? DecorationImage(
+                                      image: FileImage(File(widget.avatarPath!)),
+                                      fit: BoxFit.cover,
+                                    )
+                                  : null,
+                            ),
+                            child: hasAvatar
                                 ? null
-                                : LinearGradient(
-                                    colors: _isGroup
-                                        ? [Colors.teal.shade500, Colors.cyan.shade600]
-                                        : [Colors.deepPurple.shade400, Colors.purple.shade600],
-                                  ),
-                            image: hasAvatar
-                                ? DecorationImage(
-                                    image: FileImage(File(widget.avatarPath!)),
-                                    fit: BoxFit.cover,
-                                  )
-                                : null,
-                          ),
-                          child: hasAvatar
-                              ? null
-                              : Center(
-                                  child: _isGroup
-                                      ? const Icon(Icons.group, size: 40, color: Colors.white)
-                                      : Text(
-                                          widget.sender.isNotEmpty
-                                              ? widget.sender.characters.first.toUpperCase()
-                                              : '?',
-                                          style: const TextStyle(
-                                            fontSize: 34,
-                                            fontWeight: FontWeight.bold,
-                                            color: Colors.white,
+                                : Center(
+                                    child: _isGroup
+                                        ? const Icon(Icons.group, size: 40, color: Colors.white)
+                                        : Text(
+                                            widget.sender.isNotEmpty
+                                                ? widget.sender.characters.first.toUpperCase()
+                                                : '?',
+                                            style: const TextStyle(
+                                              fontSize: 34,
+                                              fontWeight: FontWeight.bold,
+                                              color: Colors.white,
+                                            ),
                                           ),
-                                        ),
-                                ),
-                        ),
+                                  ),
+                          );
+                          if (!hasAvatar) return profileAvatar;
+                          final heroTag =
+                              'chat_info_header_avatar_${widget.sender}_${widget.app}';
+                          return GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () =>
+                                _openAvatarViewer(widget.avatarPath!, heroTag),
+                            child: Hero(tag: heroTag, child: profileAvatar),
+                          );
+                        })(),
                         const SizedBox(height: 14),
                         Text(
                           widget.sender,
@@ -520,17 +575,18 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                           textAlign: TextAlign.center,
                         ),
                         const SizedBox(height: 6),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
+                        Wrap(
+                          alignment: WrapAlignment.center,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 6,
+                          runSpacing: 6,
                           children: [
                             _getAppIcon(widget.app, size: 14),
-                            const SizedBox(width: 6),
                             Text(
                               widget.app,
                               style: TextStyle(color: Colors.grey.shade400, fontSize: 13),
                             ),
-                            if (_isGroup) ...[
-                              const SizedBox(width: 8),
+                            if (_isGroup)
                               Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                                 decoration: BoxDecoration(
@@ -547,7 +603,6 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                                   ),
                                 ),
                               ),
-                            ],
                           ],
                         ),
                       ],
@@ -647,21 +702,27 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  const Icon(Icons.filter_list_rounded, color: Colors.deepPurpleAccent, size: 18),
-                  const SizedBox(width: 8),
-                  const Text(
-                    'Filter by Sender',
-                    style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white,
+              Expanded(
+                child: Row(
+                  children: [
+                    const Icon(Icons.filter_list_rounded, color: Colors.deepPurpleAccent, size: 18),
+                    const SizedBox(width: 8),
+                    const Flexible(
+                      child: Text(
+                        'Filter by Sender',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.bold,
+                          color: Colors.white,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-              if (_groupMembersWithStats.length > 4)
+              if (_groupMembersWithStats.length > 4) ...[
+                const SizedBox(width: 8),
                 TextButton.icon(
                   onPressed: _showAllMembersPickerModal,
                   icon: const Icon(Icons.search, size: 16, color: Colors.deepPurpleAccent),
@@ -674,6 +735,7 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                     visualDensity: VisualDensity.compact,
                   ),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 10),
@@ -698,7 +760,11 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                     label: name,
                     count: count,
                     isSelected: isSelected,
-                    avatarWidget: _buildMemberAvatar(name, size: 20),
+                    avatarWidget: _buildMemberAvatar(
+                      name,
+                      size: 20,
+                      enableTapToView: false,
+                    ),
                     onTap: () => _selectSender(isSelected ? null : name),
                   );
                 }),
@@ -778,66 +844,81 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
         borderRadius: BorderRadius.circular(14),
         border: Border.all(color: Colors.deepPurpleAccent.withValues(alpha: 0.5)),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _buildMemberAvatar(senderName, size: 38),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
+          Row(
+            children: [
+              _buildMemberAvatar(
+                senderName,
+                size: 38,
+                heroTag: 'info_top_avatar_$senderName',
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      'Filtered by: ',
-                      style: TextStyle(color: Colors.grey.shade400, fontSize: 12),
-                    ),
-                    Flexible(
-                      child: Text(
-                        senderName,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 15,
-                          fontWeight: FontWeight.bold,
-                        ),
-                        overflow: TextOverflow.ellipsis,
+                    Text.rich(
+                      TextSpan(
+                        children: [
+                          TextSpan(
+                            text: 'Filtered by: ',
+                            style: TextStyle(color: Colors.grey.shade400, fontSize: 12),
+                          ),
+                          TextSpan(
+                            text: senderName,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ],
                       ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '$_totalMessages messages ($percentage% of group)',
+                      style: const TextStyle(color: Colors.deepPurpleAccent, fontSize: 12),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
                   ],
                 ),
-                const SizedBox(height: 2),
-                Text(
-                  '$_totalMessages messages ($percentage% of group)',
-                  style: const TextStyle(color: Colors.deepPurpleAccent, fontSize: 12),
-                ),
-              ],
-            ),
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                icon: const Icon(Icons.close, color: Colors.white70, size: 18),
+                tooltip: 'Clear sender filter',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                onPressed: () => _selectSender(null),
+              ),
+            ],
           ),
-          // "Filter in Chat" Button
-          ElevatedButton.icon(
-            onPressed: () {
-              Navigator.pop(context, {
-                'action': 'filter_sender',
-                'sender': senderName,
-              });
-            },
-            icon: const Icon(Icons.chat_outlined, size: 14),
-            label: const Text('In Chat', style: TextStyle(fontSize: 12)),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.deepPurple,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              minimumSize: const Size(0, 32),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerRight,
+            child: ElevatedButton.icon(
+              onPressed: () {
+                Navigator.pop(context, {
+                  'action': 'filter_sender',
+                  'sender': senderName,
+                });
+              },
+              icon: const Icon(Icons.chat_outlined, size: 14),
+              label: const Text('In Chat', style: TextStyle(fontSize: 12)),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.deepPurple,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                minimumSize: const Size(0, 32),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+              ),
             ),
-          ),
-          const SizedBox(width: 6),
-          IconButton(
-            icon: const Icon(Icons.close, color: Colors.white70, size: 18),
-            tooltip: 'Clear sender filter',
-            padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
-            onPressed: () => _selectSender(null),
           ),
         ],
       ),
@@ -851,23 +932,28 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Message Activity',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  _selectedSender != null
-                      ? 'Activity by $_selectedSender'
-                      : 'Activity across all members',
-                  style: TextStyle(fontSize: 12, color: Colors.grey.shade400),
-                ),
-              ],
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Message Activity',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    _selectedSender != null
+                        ? 'Activity by $_selectedSender'
+                        : 'Activity across all members',
+                    style: TextStyle(fontSize: 12, color: Colors.grey.shade400),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
             ),
-            if (_dailyCounts.isNotEmpty)
+            if (_dailyCounts.isNotEmpty) ...[
+              const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                 decoration: BoxDecoration(
@@ -879,6 +965,7 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                   style: const TextStyle(color: Colors.white70, fontSize: 11),
                 ),
               ),
+            ],
           ],
         ),
         const SizedBox(height: 14),
@@ -938,20 +1025,23 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  'Members Breakdown',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  'Tap any member to view their individual activity & stats',
-                  style: TextStyle(fontSize: 12, color: Colors.grey.shade400),
-                ),
-              ],
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Members Breakdown',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    'Tap any member to view their individual activity & stats',
+                    style: TextStyle(fontSize: 12, color: Colors.grey.shade400),
+                  ),
+                ],
+              ),
             ),
+            const SizedBox(width: 8),
             PopupMenuButton<bool>(
               icon: const Icon(Icons.sort, color: Colors.white70, size: 20),
               tooltip: 'Sort members',
@@ -1065,9 +1155,16 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                   color: isSelected ? Colors.deepPurple.shade900.withValues(alpha: 0.35) : null,
                   child: Row(
                     children: [
-                      SizedBox(width: 24, child: Center(child: rankWidget)),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(minWidth: 26),
+                        child: Center(child: rankWidget),
+                      ),
                       const SizedBox(width: 8),
-                      _buildMemberAvatar(name, size: 38),
+                      _buildMemberAvatar(
+                        name,
+                        size: 38,
+                        heroTag: 'info_member_avatar_$name',
+                      ),
                       const SizedBox(width: 12),
                       Expanded(
                         child: Column(
@@ -1086,6 +1183,7 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                 ),
+                                const SizedBox(width: 8),
                                 Text(
                                   '$count msgs',
                                   style: const TextStyle(
@@ -1110,19 +1208,25 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                               ),
                             ),
                             const SizedBox(height: 6),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                Text(
-                                  '$percentStr% of group • $mediaCount media',
-                                  style: TextStyle(color: Colors.grey.shade400, fontSize: 12),
-                                ),
-                                if (lastTs != null)
+                            SizedBox(
+                              width: double.infinity,
+                              child: Wrap(
+                                alignment: WrapAlignment.spaceBetween,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                spacing: 8,
+                                runSpacing: 2,
+                                children: [
                                   Text(
-                                    _formatLastActive(lastTs),
-                                    style: TextStyle(color: Colors.grey.shade500, fontSize: 11),
+                                    '$percentStr% of group • $mediaCount media',
+                                    style: TextStyle(color: Colors.grey.shade400, fontSize: 12),
                                   ),
-                              ],
+                                  if (lastTs != null)
+                                    Text(
+                                      _formatLastActive(lastTs),
+                                      style: TextStyle(color: Colors.grey.shade500, fontSize: 11),
+                                    ),
+                                ],
+                              ),
                             ),
                           ],
                         ),
@@ -1151,10 +1255,14 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            Text(
-              _selectedSender != null ? 'Media by $_selectedSender' : 'Media Gallery',
-              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
+            Expanded(
+              child: Text(
+                _selectedSender != null ? 'Media by $_selectedSender' : 'Media Gallery',
+                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
+            const SizedBox(width: 8),
             Text(
               '${_mediaMessages.length} items',
               style: TextStyle(fontSize: 12, color: Colors.grey.shade400),
@@ -1260,6 +1368,8 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
               Text(
                 subtitle,
                 style: TextStyle(color: Colors.grey.shade500, fontSize: 11),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
             ],
           ],
@@ -1290,6 +1400,23 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
         ? [Colors.teal.shade400, Colors.green.shade600]
         : [Colors.purpleAccent, Colors.pinkAccent];
 
+    const countStyle = TextStyle(
+      color: Colors.white,
+      fontSize: 12,
+      fontWeight: FontWeight.bold,
+    );
+    final labelPainter = TextPainter(
+      text: TextSpan(
+        text: maxCount.toInt().toString(),
+        style: countStyle,
+      ),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      maxLines: 1,
+    )..layout();
+    final reservedLabelWidth = labelPainter.width + 10.0; // 8px gap + 2px buffer
+    labelPainter.dispose();
+
     return Column(
       children: displayData.map((d) {
         final dayStr = d['day'] as String;
@@ -1314,20 +1441,24 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                 child: Text(
                   dateLabel,
                   style: TextStyle(color: Colors.grey.shade400, fontSize: 12),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: LayoutBuilder(
                   builder: (context, constraints) {
-                    final maxBarWidth = constraints.maxWidth - 44;
-                    final barWidth = maxBarWidth * widthFactor;
+                    final maxBarWidth = (constraints.maxWidth - reservedLabelWidth)
+                        .clamp(4.0, double.infinity);
+                    final barWidth =
+                        (maxBarWidth * widthFactor).clamp(4.0, maxBarWidth);
 
                     return Row(
                       children: [
                         Container(
                           height: 24,
-                          width: barWidth > 0 ? barWidth : 2,
+                          width: barWidth,
                           decoration: BoxDecoration(
                             gradient: LinearGradient(
                               colors: chartGradient,
@@ -1338,12 +1469,12 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                           ),
                         ),
                         const SizedBox(width: 8),
-                        Text(
-                          count.toString(),
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
+                        Flexible(
+                          child: Text(
+                            count.toString(),
+                            style: countStyle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                           ),
                         ),
                       ],

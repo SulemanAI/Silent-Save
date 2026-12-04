@@ -26,6 +26,7 @@ class CallRecordingRepository {
   static const String prefKeyAutoDelete15Days =
       'call_recorder_auto_delete_15_days';
   static const int retentionDays = 15;
+  static const Duration trashRetention = Duration(hours: 24);
   static const int storageMeterReferenceBytes = 500 * 1024 * 1024; // 500 MB meter scale
 
   final CallRecorderPlatformChannel _platform;
@@ -301,8 +302,36 @@ class CallRecordingRepository {
     return rows > 0;
   }
 
+  /// Permanently removes trashed call recordings once [retention] (default
+  /// 24 hours) has elapsed since they were moved to trash.
+  Future<int> purgeExpiredTrash({Duration retention = trashRetention}) async {
+    final expired = await _dbHelper.getExpiredTrashedCallRecordings(
+      retention: retention,
+    );
+    if (expired.isEmpty) return 0;
+
+    int deletedCount = 0;
+    for (final row in expired) {
+      final id = (row['id'] as num?)?.toInt();
+      if (id == null) continue;
+      final filePath = row['file_path'] as String?;
+      if (await _removeRecordingPermanently(id, filePath)) {
+        deletedCount++;
+      }
+    }
+    if (deletedCount > 0) {
+      debugPrint(
+        '[CallRecordingRepository] Auto-purged $deletedCount trashed recording(s) older than ${retention.inHours}h',
+      );
+    }
+    return deletedCount;
+  }
+
   /// Lists all call recordings currently in Call Recordings Trash.
   Future<List<CallRecording>> getTrashedRecordings() async {
+    try {
+      await purgeExpiredTrash();
+    } catch (_) {}
     final rows = await _dbHelper.getTrashedCallRecordings();
     return rows.map(CallRecording.fromMap).toList(growable: false);
   }

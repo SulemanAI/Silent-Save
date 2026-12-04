@@ -1319,6 +1319,7 @@ class NotificationListener : NotificationListenerService() {
             if (!rawMessages.isNullOrEmpty()) {
                 val lastBundle = rawMessages.lastOrNull() as? Bundle
                 if (lastBundle != null) {
+                    val lastMime = lastBundle.getString("type") ?: lastBundle.getString("dataMimeType")
                     val msgUri = try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             lastBundle.getParcelable("uri", Uri::class.java) ?: lastBundle.getParcelable("dataUri", Uri::class.java)
@@ -1329,8 +1330,19 @@ class NotificationListener : NotificationListenerService() {
                     } catch (_: Exception) { null }
 
                     if (msgUri != null) {
-                        val path = extractMediaFromContentUri(msgUri, "image/jpeg", title, packageName, timestamp)
-                        if (path != null) return path
+                        val effectiveMime = lastMime ?: try {
+                            contentResolver.getType(msgUri)
+                        } catch (_: Exception) { null }
+                        if (effectiveMime == null || effectiveMime.startsWith("image/")) {
+                            val path = extractMediaFromContentUri(
+                                msgUri,
+                                effectiveMime ?: "image/jpeg",
+                                title,
+                                packageName,
+                                timestamp
+                            )
+                            if (path != null) return path
+                        }
                     }
 
                     val msgBmp = extractBitmapFromBundle(lastBundle, "android.pictureIcon", packageName)
@@ -1358,12 +1370,15 @@ class NotificationListener : NotificationListenerService() {
         uri: Uri, mimeType: String?, title: String, packageName: String, timestamp: Long
     ): String? {
         return try {
-            val isImage = mimeType == null || mimeType.startsWith("image/")
+            val effectiveMime = mimeType ?: try {
+                contentResolver.getType(uri)
+            } catch (_: Exception) { null }
+            val isImage = effectiveMime == null || effectiveMime.startsWith("image/")
             val ext = when {
-                mimeType?.startsWith("video/") == true -> "mp4"
-                mimeType?.startsWith("audio/") == true -> "opus"
-                mimeType?.startsWith("application/pdf") == true -> "pdf"
-                mimeType?.startsWith("application/") == true -> "bin"
+                effectiveMime?.startsWith("video/") == true -> "mp4"
+                effectiveMime?.startsWith("audio/") == true -> "opus"
+                effectiveMime?.startsWith("application/pdf") == true -> "pdf"
+                effectiveMime?.startsWith("application/") == true -> "bin"
                 else -> "jpg"
             }
 
@@ -1620,7 +1635,7 @@ class NotificationListener : NotificationListenerService() {
                             }
                             CoroutineScope(Dispatchers.IO).launch {
                                 try {
-                                    for (retryDelay in listOf(50L, 150L, 350L, 750L, 1500L, 3000L)) {
+                                    for (retryDelay in listOf(50L, 150L, 350L, 750L, 1500L, 3000L, 5000L, 10000L, 15000L, 25000L)) {
                                         delay(retryDelay)
                                         val extracted = extractMediaFromContentUri(retryUri, retryMime, retryTitle, retryPkg, retryTime)
                                         if (extracted != null) {

@@ -11,6 +11,15 @@ class CleanupWorker(context: Context, params: WorkerParameters) : Worker(context
         return try {
             // Clean up 24-hour trash files from captures
             SilentCaptureService.cleanupTrash(applicationContext)
+
+            // Auto-empty Call Recordings Trash entries older than 24 hours
+            try {
+                com.silentsave.silentsave.callrecorder.CallRecordingRepository
+                    .getInstance(applicationContext)
+                    .purgeExpiredTrash()
+            } catch (e: Exception) {
+                android.util.Log.w("CleanupWorker", "Call trash cleanup error: ${e.message}")
+            }
             
             // Rolling cleanup of unlinked media attachments older than 7 days,
             // then 15-day retention for ALL captured media (except user-saved messages)

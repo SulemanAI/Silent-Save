@@ -52,6 +52,7 @@ class _HomeScreenState extends State<HomeScreen>
   double _horizontalDragTotal = 0;
   bool _isDraggingVertically = false;
 
+  static const int _capturesTabIndex = 3;
   final LocalAuthentication _localAuth = LocalAuthentication();
   bool _isCapturesAuthenticated = false;
   int _previousTabIndex = 0;
@@ -91,7 +92,7 @@ class _HomeScreenState extends State<HomeScreen>
       return; // Wait for animation to finish or only trigger on definitive changes
     }
 
-    if (_tabController.index == 2) {
+    if (_tabController.index == _capturesTabIndex) {
       if (!_isCapturesAuthenticated) {
         bool authenticated = false;
         try {
@@ -120,6 +121,8 @@ class _HomeScreenState extends State<HomeScreen>
           // Revert back to the previous tab
           _tabController.animateTo(_previousTabIndex);
         }
+      } else if (mounted) {
+        setState(() {});
       }
     } else {
       _previousTabIndex = _tabController.index;
@@ -362,7 +365,6 @@ class _HomeScreenState extends State<HomeScreen>
         messenger.showSnackBar(
           const SnackBar(
             content: Text('✓ Message capture listener is connected and active.'),
-            backgroundColor: Colors.green,
             duration: Duration(seconds: 2),
           ),
         );
@@ -393,7 +395,6 @@ class _HomeScreenState extends State<HomeScreen>
         messenger.showSnackBar(
           const SnackBar(
             content: Text('✓ Reconnected successfully!'),
-            backgroundColor: Colors.green,
             duration: Duration(seconds: 2),
           ),
         );
@@ -870,19 +871,19 @@ class _HomeScreenState extends State<HomeScreen>
             ),
             Tab(
               icon: Icon(
-                Icons.camera_alt,
-                size: 24,
-                color: Colors.deepPurpleAccent,
-              ),
-              text: 'Captures',
-            ),
-            Tab(
-              icon: Icon(
                 Icons.phone_in_talk,
                 size: 24,
                 color: Colors.tealAccent,
               ),
               text: 'Calls',
+            ),
+            Tab(
+              icon: Icon(
+                Icons.camera_alt,
+                size: 24,
+                color: Colors.deepPurpleAccent,
+              ),
+              text: 'Captures',
             ),
           ],
         ),
@@ -931,8 +932,8 @@ class _HomeScreenState extends State<HomeScreen>
                       children: [
                         _buildConversationList('com.whatsapp'),
                         _buildConversationList('com.instagram.android'),
-                        const CaptureScreen(),
                         const CallRecorderScreen(),
+                        const CaptureScreen(),
                       ],
                     ),
                   ),

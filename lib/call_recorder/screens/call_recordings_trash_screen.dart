@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
-import 'package:intl/intl.dart';
 import '../controller/call_recorder_controller.dart';
 import '../models/call_recording.dart';
 import 'call_recordings_list_screen.dart';
@@ -285,8 +284,14 @@ class _CallRecordingsTrashScreenState extends State<CallRecordingsTrashScreen> {
   }
 
   String _formatTrashedAt(DateTime? dt) {
-    if (dt == null) return 'Trashed';
-    return 'Trashed ${DateFormat('MMM d, HH:mm').format(dt)}';
+    if (dt == null) return '24h left';
+    final remaining = dt.add(const Duration(hours: 24)).difference(DateTime.now());
+    if (remaining <= Duration.zero) return 'Expiring soon';
+    final hours = remaining.inHours;
+    final mins = remaining.inMinutes.remainder(60);
+    if (hours > 0) return '${hours}h ${mins}m left';
+    if (mins > 0) return '${mins}m left';
+    return '<1m left';
   }
 
   void _showSnack(String msg, {bool isError = false}) {
@@ -296,7 +301,6 @@ class _CallRecordingsTrashScreenState extends State<CallRecordingsTrashScreen> {
       SnackBar(
         duration: const Duration(seconds: 2),
         content: Text(msg),
-        backgroundColor: isError ? Colors.red.shade800 : null,
       ),
       duration: const Duration(seconds: 2),
     );
@@ -424,7 +428,7 @@ class _CallRecordingsTrashScreenState extends State<CallRecordingsTrashScreen> {
             ),
             const SizedBox(height: 6),
             Text(
-              'Deleted call recordings are moved here so you can restore or permanently delete them.',
+              'Deleted call recordings stay here for 24 hours before being permanently removed.',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12.5, color: Colors.grey.shade600),
             ),

@@ -9,6 +9,7 @@ import 'encryption_service.dart';
 class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
+  static Future<Database>? _initFuture;
   final EncryptionService _encryptionService = EncryptionService.instance;
 
   // Guard: prevent cleanupCorruptedMediaLinks from running concurrently.
@@ -22,9 +23,16 @@ class DatabaseHelper {
   DatabaseHelper._init();
 
   Future<Database> get database async {
-    if (_database != null) return _database!;
-    _database = await _initDB('silentsave.db');
-    return _database!;
+    if (_database != null && _database!.isOpen) return _database!;
+    _initFuture ??= _initDB('silentsave.db')
+        .then((db) {
+          _database = db;
+          return db;
+        })
+        .whenComplete(() {
+          _initFuture = null;
+        });
+    return _initFuture!;
   }
 
   Future<Database> _initDB(String filePath) async {
@@ -53,7 +61,11 @@ class DatabaseHelper {
     await _ensureColumns(db);
     // Safety net: ensure call_recordings table exists even if NativeDatabaseHelper opened DB first at v9
     await _createCallRecordingsTable(db);
-    await _removeDuplicateMessages(db);
+    try {
+      await _removeDuplicateMessages(db);
+    } catch (e) {
+      debugPrint('[DatabaseHelper] _removeDuplicateMessages skipped: $e');
+    }
     // Do NOT call cleanupCorruptedMediaLinks here — the native NativeDatabaseHelper
     // also runs it on every service start. Running it during DB init while the
     // native side is actively writing causes immediate DB lock errors.
@@ -62,43 +74,336 @@ class DatabaseHelper {
     return db;
   }
 
-  Future<void> _removeDuplicateMessages(Database db) async {
-    await db.transaction((txn) async {
-      final duplicates = await txn.rawQuery('''
-        SELECT newer.id as duplicateId,
-               older.id as keepId,
-               newer.mediaPath as duplicateMedia
-        FROM messages newer
-        JOIN messages older
-          ON older.sender = newer.sender
-         AND older.app = newer.app
-         AND older.message = newer.message
-         AND older.id < newer.id
-         AND ABS(older.timestamp - newer.timestamp) <= 2000
-         AND COALESCE(NULLIF(TRIM(older.senderName), ''), older.sender)
-             = COALESCE(NULLIF(TRIM(newer.senderName), ''), newer.sender)
-        WHERE newer.isDeleted = 0
-      ''');
+  String _normalizedMemberName(String? senderName, String sender) {
+    final trimmedName = senderName?.trim();
+    if (trimmedName != null && trimmedName.isNotEmpty) {
+      return trimmedName;
+    }
+    return sender.trim();
+  }
 
-      for (final duplicate in duplicates) {
-        final keepId = duplicate['keepId'] as int;
-        final duplicateId = duplicate['duplicateId'] as int;
-        final duplicateMedia = duplicate['duplicateMedia'] as String?;
+  /// Public wrapper to clean up duplicate message rows in SQLite.
+  Future<int> removeDuplicateMessages() async {
+    final db = await database;
+    return _removeDuplicateMessages(db);
+  }
 
-        if (duplicateMedia != null && duplicateMedia.isNotEmpty) {
-          await txn.rawUpdate(
-            '''
-            UPDATE messages
-            SET mediaPath = ?
-            WHERE id = ?
-              AND (mediaPath IS NULL OR mediaPath = '')
-            ''',
-            [duplicateMedia, keepId],
+  /// Finds an existing non-deleted message within ±2 seconds matching
+  /// `(sender, app, memberName)` and plaintext content (even when one row is
+  /// plaintext and the other is AES-encrypted).
+  Future<Map<String, Object?>?> _findDuplicateMessageRow(
+    DatabaseExecutor db, {
+    required String sender,
+    required String app,
+    required String memberName,
+    required String plainText,
+    required String encryptedMessage,
+    required bool isEncrypted,
+    required int timestampMs,
+    int? excludeId,
+  }) async {
+    final cleanSender = sender.trim();
+    final cleanPlain = plainText.trim();
+    const dedupWindowMs = 2000;
+
+    final where = excludeId != null
+        ? 'sender = ? AND app = ? AND isDeleted = 0 AND id != ? AND timestamp BETWEEN ? AND ?'
+        : 'sender = ? AND app = ? AND isDeleted = 0 AND timestamp BETWEEN ? AND ?';
+    final whereArgs = <Object?>[
+      cleanSender,
+      app,
+      if (excludeId != null) excludeId,
+      timestampMs - dedupWindowMs,
+      timestampMs + dedupWindowMs,
+    ];
+
+    final candidates = await db.query(
+      'messages',
+      columns: [
+        'id',
+        'sender',
+        'senderName',
+        'message',
+        'timestamp',
+        'mediaPath',
+        'avatarPath',
+        'isSaved',
+        'isRead',
+      ],
+      where: where,
+      whereArgs: whereArgs,
+      orderBy: 'id ASC',
+    );
+
+    if (candidates.isEmpty) return null;
+
+    if (isEncrypted) {
+      await _encryptionService.initializeEncryption();
+    }
+
+    for (final row in candidates) {
+      final rowMember = _normalizedMemberName(
+        row['senderName'] as String?,
+        row['sender'] as String? ?? cleanSender,
+      );
+      if (rowMember != memberName) continue;
+
+      final rawMsg = (row['message'] as String? ?? '');
+      if (rawMsg == encryptedMessage || rawMsg.trim() == cleanPlain) {
+        return row;
+      }
+      if (isEncrypted) {
+        final decrypted = (await _encryptionService.decrypt(rawMsg)).trim();
+        if (decrypted == cleanPlain) {
+          return row;
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Merges missing media/avatar/flags (and encrypted text if needed) onto an
+  /// existing matched row.
+  Future<void> _mergeIntoExistingRow(
+    DatabaseExecutor db, {
+    required Map<String, Object?> existing,
+    required String? newMediaPath,
+    required String? newAvatarPath,
+    String? encryptedMessage,
+    int isSaved = 0,
+    int isRead = 0,
+  }) async {
+    final updates = <String, Object?>{};
+    final existingMedia = existing['mediaPath'] as String?;
+    if ((existingMedia == null || existingMedia.isEmpty) &&
+        newMediaPath != null &&
+        newMediaPath.isNotEmpty) {
+      updates['mediaPath'] = newMediaPath;
+    }
+    final existingAvatar = existing['avatarPath'] as String?;
+    if ((existingAvatar == null || existingAvatar.isEmpty) &&
+        newAvatarPath != null &&
+        newAvatarPath.isNotEmpty) {
+      updates['avatarPath'] = newAvatarPath;
+    }
+    final existingSaved = (existing['isSaved'] as num?)?.toInt() ?? 0;
+    if (isSaved > existingSaved) {
+      updates['isSaved'] = isSaved;
+    }
+    final existingRead = (existing['isRead'] as num?)?.toInt() ?? 0;
+    if (isRead > existingRead) {
+      updates['isRead'] = isRead;
+    }
+    if (encryptedMessage != null && existing['message'] != encryptedMessage) {
+      updates['message'] = encryptedMessage;
+    }
+
+    if (updates.isNotEmpty) {
+      await db.update(
+        'messages',
+        updates,
+        where: 'id = ?',
+        whereArgs: [existing['id']],
+      );
+    }
+  }
+
+  Future<int> _removeDuplicateMessages(Database db) async {
+    final rows = await db.rawQuery('''
+      SELECT id, sender, app,
+             COALESCE(NULLIF(TRIM(senderName), ''), TRIM(sender)) AS memberName,
+             message, timestamp, mediaPath, avatarPath, isSaved, isRead
+      FROM messages
+      WHERE isDeleted = 0
+      ORDER BY sender ASC, app ASC, memberName ASC, timestamp ASC, id ASC
+    ''');
+
+    if (rows.length < 2) return 0;
+
+    final isEncrypted = await _encryptionService.isEncryptionEnabled();
+    if (isEncrypted) {
+      await _encryptionService.initializeEncryption();
+    }
+
+    final window = <_DedupEntry>[];
+    final dirtyKeeps = <int, _DedupEntry>{};
+    final dropIds = <int>[];
+    final repointMediaIds = <int, int>{}; // dropId -> keepId
+
+    String currentGroupKey = '';
+
+    Future<String> getPlainTrimmed(_DedupEntry entry) async {
+      if (entry.plainTrimmed != null) return entry.plainTrimmed!;
+      if (!isEncrypted) {
+        entry.plainTrimmed = entry.rawMessage.trim();
+      } else {
+        entry.plainTrimmed =
+            (await _encryptionService.decrypt(entry.rawMessage)).trim();
+      }
+      return entry.plainTrimmed!;
+    }
+
+    for (final row in rows) {
+      final id = (row['id'] as num).toInt();
+      final sender = (row['sender'] as String? ?? '');
+      final app = (row['app'] as String? ?? '');
+      final memberName = (row['memberName'] as String? ?? '').trim();
+      final groupKey = '$sender\u0000$app\u0000$memberName';
+      final ts = (row['timestamp'] as num).toInt();
+
+      if (groupKey != currentGroupKey) {
+        window.clear();
+        currentGroupKey = groupKey;
+      } else {
+        while (window.isNotEmpty && (ts - window.first.timestamp) > 2000) {
+          window.removeAt(0);
+        }
+      }
+
+      final current = _DedupEntry(
+        id: id,
+        rawMessage: row['message'] as String? ?? '',
+        timestamp: ts,
+        mediaPath: row['mediaPath'] as String?,
+        avatarPath: row['avatarPath'] as String?,
+        isSaved: (row['isSaved'] as num?)?.toInt() ?? 0,
+        isRead: (row['isRead'] as num?)?.toInt() ?? 0,
+      );
+
+      if (window.isEmpty) {
+        window.add(current);
+        continue;
+      }
+
+      final currentPlain = await getPlainTrimmed(current);
+      int matchIdx = -1;
+      for (int i = 0; i < window.length; i++) {
+        final candidatePlain = await getPlainTrimmed(window[i]);
+        if (candidatePlain == currentPlain) {
+          matchIdx = i;
+          break;
+        }
+      }
+
+      if (matchIdx == -1) {
+        window.add(current);
+        continue;
+      }
+
+      final existing = window[matchIdx];
+      bool preferCurrent = false;
+      if (isEncrypted) {
+        final existingEncrypted =
+            existing.rawMessage.trim() != existing.plainTrimmed;
+        final currentEncrypted =
+            current.rawMessage.trim() != current.plainTrimmed;
+        if (!existingEncrypted && currentEncrypted) {
+          preferCurrent = true;
+        }
+      }
+
+      final keep = preferCurrent ? current : existing;
+      final drop = preferCurrent ? existing : current;
+
+      if (preferCurrent) {
+        window[matchIdx] = keep;
+        dirtyKeeps.remove(drop.id);
+        // Repoint any earlier dropped rows that pointed to the previous keeper.
+        for (final entry in repointMediaIds.entries.toList()) {
+          if (entry.value == drop.id) {
+            repointMediaIds[entry.key] = keep.id;
+          }
+        }
+      }
+
+      bool changed = false;
+      if ((keep.mediaPath == null || keep.mediaPath!.isEmpty) &&
+          drop.mediaPath != null &&
+          drop.mediaPath!.isNotEmpty) {
+        keep.mediaPath = drop.mediaPath;
+        changed = true;
+      }
+      if ((keep.avatarPath == null || keep.avatarPath!.isEmpty) &&
+          drop.avatarPath != null &&
+          drop.avatarPath!.isNotEmpty) {
+        keep.avatarPath = drop.avatarPath;
+        changed = true;
+      }
+      if (drop.isSaved > keep.isSaved) {
+        keep.isSaved = drop.isSaved;
+        changed = true;
+      }
+      if (drop.isRead > keep.isRead) {
+        keep.isRead = drop.isRead;
+        changed = true;
+      }
+      if (changed || preferCurrent) {
+        dirtyKeeps[keep.id] = keep;
+      }
+
+      dropIds.add(drop.id);
+      repointMediaIds[drop.id] = keep.id;
+    }
+
+    if (dropIds.isEmpty) return 0;
+
+    // Pre-fetch referenced notification_ids so we only touch media_attachments
+    // when a dropped message actually owns attachments.
+    final mediaRefRows = await db.rawQuery(
+      'SELECT DISTINCT notification_id FROM media_attachments WHERE notification_id IS NOT NULL',
+    );
+    final mediaRefIds = mediaRefRows
+        .map((r) => (r['notification_id'] as num?)?.toInt())
+        .whereType<int>()
+        .toSet();
+
+    if (dirtyKeeps.isNotEmpty) {
+      await db.transaction((txn) async {
+        for (final keep in dirtyKeeps.values) {
+          await txn.update(
+            'messages',
+            {
+              'mediaPath': keep.mediaPath,
+              'avatarPath': keep.avatarPath,
+              'isSaved': keep.isSaved,
+              'isRead': keep.isRead,
+            },
+            where: 'id = ?',
+            whereArgs: [keep.id],
           );
         }
-        await txn.delete('messages', where: 'id = ?', whereArgs: [duplicateId]);
+      });
+    }
+
+    const chunkSize = 500;
+    for (int i = 0; i < dropIds.length; i += chunkSize) {
+      final end = (i + chunkSize < dropIds.length) ? i + chunkSize : dropIds.length;
+      final chunk = dropIds.sublist(i, end);
+      await db.transaction((txn) async {
+        for (final dropId in chunk) {
+          if (mediaRefIds.contains(dropId)) {
+            final keepId = repointMediaIds[dropId];
+            if (keepId != null) {
+              await txn.rawUpdate(
+                'UPDATE media_attachments SET notification_id = ? WHERE notification_id = ?',
+                [keepId, dropId],
+              );
+            }
+          }
+        }
+        final placeholders = List.filled(chunk.length, '?').join(',');
+        await txn.rawDelete(
+          'DELETE FROM messages WHERE id IN ($placeholders)',
+          chunk,
+        );
+      });
+      if (end < dropIds.length) {
+        await Future<void>.delayed(Duration.zero);
       }
-    });
+    }
+
+    debugPrint('[DatabaseHelper] Removed ${dropIds.length} duplicate message(s)');
+    return dropIds.length;
   }
 
   /// Verify critical columns exist and add them if missing.
@@ -291,68 +596,64 @@ class DatabaseHelper {
     final db = await database;
 
     // Encrypt message if encryption is enabled
+    final cleanSender = message.sender.trim();
+    final plainText = message.message.trim();
+    final cleanSenderName = message.senderName?.trim();
+    final memberName = _normalizedMemberName(cleanSenderName, cleanSender);
     final isEncrypted = await _encryptionService.isEncryptionEnabled();
     final encryptedMessage = isEncrypted
-        ? await _encryptionService.encrypt(message.message)
-        : message.message;
+        ? await _encryptionService.encrypt(plainText)
+        : plainText;
 
-    // Time-window dedup: check for same sender+app+message within ±2 seconds.
-    // WhatsApp/Instagram sometimes re-post the same message with slightly
-    // different timestamps, so exact-match isn't enough.
+    // Time-window dedup: check for same sender+app+member+message within ±2s,
+    // including when an existing row was saved in plaintext natively while
+    // Flutter has encryption enabled.
     final tsMs = message.timestamp.millisecondsSinceEpoch;
-    const dedupWindowMs = 2000; // ±2 seconds
-
-    final duplicateCheck = await db.query(
-      'messages',
-      where:
-          'sender = ? AND app = ? AND message = ? AND timestamp BETWEEN ? AND ?',
-      whereArgs: [
-        message.sender,
-        message.app,
-        encryptedMessage,
-        tsMs - dedupWindowMs,
-        tsMs + dedupWindowMs,
-      ],
-      limit: 1,
+    final existing = await _findDuplicateMessageRow(
+      db,
+      sender: cleanSender,
+      app: message.app,
+      memberName: memberName,
+      plainText: plainText,
+      encryptedMessage: encryptedMessage,
+      isEncrypted: isEncrypted,
+      timestampMs: tsMs,
     );
 
-    if (duplicateCheck.isNotEmpty) {
-      final existing = duplicateCheck.first;
-      final existingMedia = existing['mediaPath'] as String?;
-      if ((existingMedia == null || existingMedia.isEmpty) &&
-          message.mediaPath != null &&
-          message.mediaPath!.isNotEmpty) {
-        await db.update(
-          'messages',
-          {'mediaPath': message.mediaPath},
-          where: 'id = ?',
-          whereArgs: [existing['id']],
-        );
-        debugPrint(
-          '[DatabaseHelper] Updated mediaPath for duplicate msg #${existing['id']} -> ${message.mediaPath}',
-        );
-      } else {
-        debugPrint('[DatabaseHelper] Duplicate (±2s window), skipping');
-      }
+    if (existing != null) {
+      await _mergeIntoExistingRow(
+        db,
+        existing: existing,
+        newMediaPath: message.mediaPath,
+        newAvatarPath: message.avatarPath,
+        encryptedMessage: isEncrypted ? encryptedMessage : null,
+        isSaved: message.isSaved == true ? 1 : 0,
+        isRead: message.isRead == true ? 1 : 0,
+      );
+      debugPrint(
+        '[DatabaseHelper] Dedup merged into msg #${existing['id']} for "$cleanSender"',
+      );
       return -1;
     }
 
     final messageToInsert = MessageModel(
-      sender: message.sender,
+      sender: cleanSender,
       message: encryptedMessage,
       app: message.app,
       timestamp: message.timestamp,
       isDeleted: message.isDeleted,
       isRead: message.isRead,
       isSaved: message.isSaved,
-      senderName: message.senderName,
+      senderName: (cleanSenderName != null && cleanSenderName.isNotEmpty)
+          ? cleanSenderName
+          : cleanSender,
       isGroupChat: message.isGroupChat,
       avatarPath: message.avatarPath,
       mediaPath: message.mediaPath,
     );
 
     final result = await db.insert('messages', messageToInsert.toMap());
-    debugPrint('[DatabaseHelper] ✓ Saved #$result from "${message.sender}"');
+    debugPrint('[DatabaseHelper] ✓ Saved #$result from "$cleanSender"');
 
     return result;
   }
@@ -369,59 +670,53 @@ class DatabaseHelper {
     await db.transaction((txn) async {
       for (final message in messages) {
         try {
+          final cleanSender = message.sender.trim();
+          final plainText = message.message.trim();
+          final cleanSenderName = message.senderName?.trim();
+          final memberName = _normalizedMemberName(cleanSenderName, cleanSender);
           final encryptedMessage = isEncrypted
-              ? await _encryptionService.encrypt(message.message)
-              : message.message;
+              ? await _encryptionService.encrypt(plainText)
+              : plainText;
 
           final tsMs = message.timestamp.millisecondsSinceEpoch;
-          const dedupWindowMs = 2000;
-
-          final duplicateCheck = await txn.query(
-            'messages',
-            where:
-                'sender = ? AND app = ? AND message = ? AND timestamp BETWEEN ? AND ?',
-            whereArgs: [
-              message.sender,
-              message.app,
-              encryptedMessage,
-              tsMs - dedupWindowMs,
-              tsMs + dedupWindowMs,
-            ],
-            limit: 1,
+          final existing = await _findDuplicateMessageRow(
+            txn,
+            sender: cleanSender,
+            app: message.app,
+            memberName: memberName,
+            plainText: plainText,
+            encryptedMessage: encryptedMessage,
+            isEncrypted: isEncrypted,
+            timestampMs: tsMs,
           );
 
-          if (duplicateCheck.isNotEmpty) {
-            final existing = duplicateCheck.first;
-            final existingMedia = existing['mediaPath'] as String?;
-            if ((existingMedia == null || existingMedia.isEmpty) &&
-                message.mediaPath != null &&
-                message.mediaPath!.isNotEmpty) {
-              await txn.update(
-                'messages',
-                {'mediaPath': message.mediaPath},
-                where: 'id = ?',
-                whereArgs: [existing['id']],
-              );
-              debugPrint(
-                '[DatabaseHelper] Updated mediaPath for deduped msg #${existing['id']} -> ${message.mediaPath}',
-              );
-            } else {
-              debugPrint(
-                '[DatabaseHelper] Dedup skip: "${message.sender}" @${message.timestamp.millisecondsSinceEpoch}ms',
-              );
-            }
+          if (existing != null) {
+            await _mergeIntoExistingRow(
+              txn,
+              existing: existing,
+              newMediaPath: message.mediaPath,
+              newAvatarPath: message.avatarPath,
+              encryptedMessage: isEncrypted ? encryptedMessage : null,
+              isSaved: message.isSaved == true ? 1 : 0,
+              isRead: message.isRead == true ? 1 : 0,
+            );
+            debugPrint(
+              '[DatabaseHelper] Dedup batch-merged into msg #${existing['id']} for "$cleanSender"',
+            );
             continue;
           }
 
           final messageToInsert = MessageModel(
-            sender: message.sender,
+            sender: cleanSender,
             message: encryptedMessage,
             app: message.app,
             timestamp: message.timestamp,
             isDeleted: message.isDeleted,
             isRead: message.isRead,
             isSaved: message.isSaved,
-            senderName: message.senderName,
+            senderName: (cleanSenderName != null && cleanSenderName.isNotEmpty)
+                ? cleanSenderName
+                : cleanSender,
             isGroupChat: message.isGroupChat,
             avatarPath: message.avatarPath,
             mediaPath: message.mediaPath,
@@ -447,7 +742,8 @@ class DatabaseHelper {
   }
 
   /// Encrypts a plaintext message row previously inserted natively when
-  /// Flutter-side encryption is enabled, avoiding duplicate row insertion.
+  /// Flutter-side encryption is enabled, merging and deleting it if an
+  /// encrypted copy already exists within ±2s.
   Future<void> encryptNativeMessageInPlace(
     int id,
     String plainText, {
@@ -456,7 +752,79 @@ class DatabaseHelper {
   }) async {
     if (!await _encryptionService.isEncryptionEnabled()) return;
     final db = await database;
-    final encrypted = await _encryptionService.encrypt(plainText);
+    final rows = await db.query(
+      'messages',
+      columns: [
+        'id',
+        'sender',
+        'app',
+        'senderName',
+        'message',
+        'timestamp',
+        'mediaPath',
+        'avatarPath',
+        'isSaved',
+        'isRead',
+      ],
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return;
+
+    final row = rows.first;
+    final sender = (row['sender'] as String? ?? '').trim();
+    final app = row['app'] as String? ?? '';
+    final memberName = _normalizedMemberName(
+      row['senderName'] as String?,
+      sender,
+    );
+    final cleanPlain = plainText.trim();
+    final encrypted = await _encryptionService.encrypt(cleanPlain);
+    final tsMs = (row['timestamp'] as num).toInt();
+
+    final duplicate = await _findDuplicateMessageRow(
+      db,
+      sender: sender,
+      app: app,
+      memberName: memberName,
+      plainText: cleanPlain,
+      encryptedMessage: encrypted,
+      isEncrypted: true,
+      timestampMs: tsMs,
+      excludeId: id,
+    );
+
+    if (duplicate != null) {
+      final keepId = (duplicate['id'] as num).toInt();
+      final mergedMedia = (mediaPath != null && mediaPath.isNotEmpty)
+          ? mediaPath
+          : (row['mediaPath'] as String?);
+      final mergedAvatar = (avatarPath != null && avatarPath.isNotEmpty)
+          ? avatarPath
+          : (row['avatarPath'] as String?);
+      final rowSaved = (row['isSaved'] as num?)?.toInt() ?? 0;
+      final rowRead = (row['isRead'] as num?)?.toInt() ?? 0;
+
+      await db.transaction((txn) async {
+        await _mergeIntoExistingRow(
+          txn,
+          existing: duplicate,
+          newMediaPath: mergedMedia,
+          newAvatarPath: mergedAvatar,
+          encryptedMessage: encrypted,
+          isSaved: rowSaved,
+          isRead: rowRead,
+        );
+        await txn.rawUpdate(
+          'UPDATE media_attachments SET notification_id = ? WHERE notification_id = ?',
+          [keepId, id],
+        );
+        await txn.delete('messages', where: 'id = ?', whereArgs: [id]);
+      });
+      return;
+    }
+
     final updates = <String, Object?>{
       'message': encrypted,
       if (mediaPath != null && mediaPath.isNotEmpty) 'mediaPath': mediaPath,
@@ -556,12 +924,16 @@ class DatabaseHelper {
   /// Permanently marks one message as saved or unsaved.
   Future<int> setMessageSaved(int messageId, bool isSaved) async {
     final db = await database;
-    return db.update(
+    final updated = await db.update(
       'messages',
       {'isSaved': isSaved ? 1 : 0},
       where: 'id = ?',
       whereArgs: [messageId],
     );
+    if (isSaved && updated > 0) {
+      await _preserveMediaForSavedMessages(db, [messageId]);
+    }
+    return updated;
   }
 
   /// Updates saved state for several messages in one transaction.
@@ -571,12 +943,126 @@ class DatabaseHelper {
 
     final db = await database;
     final placeholders = List.filled(ids.length, '?').join(', ');
-    return db.update(
+    final updated = await db.update(
       'messages',
       {'isSaved': isSaved ? 1 : 0},
       where: 'id IN ($placeholders)',
       whereArgs: ids,
     );
+    if (isSaved && updated > 0) {
+      await _preserveMediaForSavedMessages(db, ids);
+    }
+    return updated;
+  }
+
+  /// Ensures saved (`isSaved = 1`) messages own a dedicated copy of their
+  /// media in `saved_media/` (even if original `mediaPath` lived on a ±2s
+  /// duplicate sibling or inside a temp/15-day directory).
+  Future<void> _preserveMediaForSavedMessages(
+    Database db,
+    List<int> messageIds,
+  ) async {
+    for (final id in messageIds) {
+      try {
+        final rows = await db.query(
+          'messages',
+          columns: [
+            'id',
+            'sender',
+            'app',
+            'senderName',
+            'timestamp',
+            'mediaPath',
+          ],
+          where: 'id = ?',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (rows.isEmpty) continue;
+        final row = rows.first;
+        final sender = (row['sender'] as String? ?? '').trim();
+        final app = row['app'] as String? ?? '';
+        final memberName = _normalizedMemberName(
+          row['senderName'] as String?,
+          sender,
+        );
+        final ts = (row['timestamp'] as num?)?.toInt() ?? 0;
+        String? mediaPath = row['mediaPath'] as String?;
+
+        // If mediaPath is missing on this row, recover from a ±2s sibling duplicate.
+        if (mediaPath == null || mediaPath.isEmpty) {
+          final siblings = await db.query(
+            'messages',
+            columns: ['id', 'sender', 'senderName', 'mediaPath'],
+            where:
+                'sender = ? AND app = ? AND isDeleted = 0 AND id != ? '
+                'AND mediaPath IS NOT NULL AND mediaPath != \'\' '
+                'AND timestamp BETWEEN ? AND ?',
+            whereArgs: [sender, app, id, ts - 2000, ts + 2000],
+          );
+          for (final sib in siblings) {
+            final sibMember = _normalizedMemberName(
+              sib['senderName'] as String?,
+              sib['sender'] as String? ?? sender,
+            );
+            if (sibMember == memberName) {
+              mediaPath = sib['mediaPath'] as String?;
+              break;
+            }
+          }
+          if (mediaPath != null && mediaPath.isNotEmpty) {
+            await db.update(
+              'messages',
+              {'mediaPath': mediaPath},
+              where: 'id = ?',
+              whereArgs: [id],
+            );
+          }
+        }
+
+        if (mediaPath == null || mediaPath.isEmpty) continue;
+        final srcFile = File(mediaPath);
+        if (!srcFile.existsSync()) continue;
+
+        final parentDir = srcFile.parent;
+        final parentFolder = basename(parentDir.path);
+        if (parentFolder == 'saved_media') {
+          await db.rawUpdate(
+            'UPDATE media_attachments SET matched = 1, notification_id = ? WHERE file_path = ? OR notification_id = ?',
+            [id, mediaPath, id],
+          );
+          continue;
+        }
+
+        final savedDirPath =
+            (parentFolder == 'media' || parentFolder == 'media_attachments')
+                ? join(parentDir.parent.path, 'saved_media')
+                : join(parentDir.path, 'saved_media');
+        final savedDir = Directory(savedDirPath);
+        if (!savedDir.existsSync()) {
+          savedDir.createSync(recursive: true);
+        }
+
+        final destPath = join(savedDirPath, '${id}_${basename(mediaPath)}');
+        final destFile = File(destPath);
+        if (!destFile.existsSync() || destFile.lengthSync() == 0) {
+          srcFile.copySync(destPath);
+        }
+
+        await db.update(
+          'messages',
+          {'mediaPath': destPath},
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        await db.rawUpdate(
+          'UPDATE media_attachments SET matched = 1, notification_id = ?, file_path = ? WHERE file_path = ? OR notification_id = ?',
+          [id, destPath, mediaPath, id],
+        );
+      } catch (e) {
+        debugPrint('[DatabaseHelper] _preserveMediaForSavedMessages($id): $e');
+      }
+    }
   }
 
   /// Returns all saved messages, newest first, with encrypted content decrypted.
@@ -1338,27 +1824,71 @@ class DatabaseHelper {
   ///
   /// Safety: only deletes files NOT referenced by any message's mediaPath,
   /// so linked media is never affected.
+  void _addPathVariants(Set<String> paths, String? path) {
+    if (path == null || path.isEmpty) return;
+    paths.add(path);
+    final f = File(path);
+    paths.add(f.absolute.path);
+    try {
+      if (f.existsSync()) {
+        paths.add(f.resolveSymbolicLinksSync());
+      }
+    } catch (_) {}
+  }
+
+  bool _isProtectedPath(String path, Set<String> protectedPaths) {
+    if (protectedPaths.contains(path)) return true;
+    final f = File(path);
+    if (protectedPaths.contains(f.absolute.path)) return true;
+    try {
+      if (f.existsSync() &&
+          protectedPaths.contains(f.resolveSymbolicLinksSync())) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   Future<int> cleanOrphanedUnmatchedAttachments() async {
     try {
       final db = await database;
       final cutoffMs =
           DateTime.now().millisecondsSinceEpoch - (48 * 60 * 60 * 1000);
 
-      // Collect file paths before deletion so we can remove physical files
+      // Collect all raw + canonical paths referenced by any message or saved attachment
+      final protectedPaths = <String>{};
+      final linkedRows = await db.rawQuery('''
+        SELECT mediaPath AS path FROM messages WHERE mediaPath IS NOT NULL AND mediaPath != ''
+        UNION
+        SELECT ma.file_path AS path FROM media_attachments ma
+        JOIN messages m ON ma.notification_id = m.id
+        WHERE m.isSaved = 1 AND ma.file_path IS NOT NULL AND ma.file_path != ''
+      ''');
+      for (final r in linkedRows) {
+        _addPathVariants(protectedPaths, r['path'] as String?);
+      }
+
+      // Collect unmatched attachment rows older than cutoff
       final rows = await db.rawQuery(
         '''
-        SELECT file_path FROM media_attachments
+        SELECT id, file_path FROM media_attachments
         WHERE matched = 0
           AND captured_at < ?
-          AND file_path NOT IN (
-            SELECT mediaPath FROM messages WHERE mediaPath IS NOT NULL AND mediaPath != '')
+          AND (notification_id IS NULL OR notification_id NOT IN (
+            SELECT id FROM messages WHERE isSaved = 1
+          ))
       ''',
         [cutoffMs],
       );
 
+      final idsToDelete = <int>[];
       int deletedFiles = 0;
       for (final row in rows) {
+        final id = (row['id'] as num?)?.toInt();
         final path = row['file_path'] as String? ?? '';
+        if (path.isNotEmpty && _isProtectedPath(path, protectedPaths)) {
+          continue;
+        }
         if (path.isNotEmpty) {
           try {
             final f = File(path);
@@ -1368,18 +1898,19 @@ class DatabaseHelper {
             }
           } catch (_) {}
         }
+        if (id != null) {
+          idsToDelete.add(id);
+        }
       }
 
-      final deletedRows = await db.rawDelete(
-        '''
-        DELETE FROM media_attachments
-        WHERE matched = 0
-          AND captured_at < ?
-          AND file_path NOT IN (
-            SELECT mediaPath FROM messages WHERE mediaPath IS NOT NULL AND mediaPath != '')
-      ''',
-        [cutoffMs],
-      );
+      int deletedRows = 0;
+      if (idsToDelete.isNotEmpty) {
+        final placeholders = List.filled(idsToDelete.length, '?').join(',');
+        deletedRows = await db.rawDelete(
+          'DELETE FROM media_attachments WHERE id IN ($placeholders)',
+          idsToDelete,
+        );
+      }
 
       if (deletedRows > 0) {
         debugPrint(
@@ -1510,10 +2041,10 @@ class DatabaseHelper {
 
         final rows = await db.query(
           'messages',
-          columns: ['id', 'message', 'timestamp'],
+          columns: ['id', 'message', 'timestamp', 'isSaved'],
           where: 'mediaPath = ?',
           whereArgs: [path],
-          orderBy: 'timestamp ASC',
+          orderBy: 'COALESCE(isSaved, 0) DESC, timestamp ASC',
         );
 
         if (rows.length <= 1) continue;
@@ -1523,15 +2054,16 @@ class DatabaseHelper {
 
         for (final row in rows) {
           final id = row['id'] as int;
+          final isRowSaved = ((row['isSaved'] as num?)?.toInt() ?? 0) == 1;
           final msg = (row['message'] as String? ?? '').toLowerCase().trim();
           final isPlaceholder =
               msg.isEmpty ||
               (!msg.startsWith('reacted ') &&
                   mediaKeywords.any((k) => msg.contains(k)));
 
-          if (winnerId == null && isPlaceholder) {
+          if (winnerId == null && (isRowSaved || isPlaceholder)) {
             winnerId = id;
-          } else {
+          } else if (!isRowSaved) {
             otherIds.add(id);
           }
         }
@@ -1540,7 +2072,11 @@ class DatabaseHelper {
           winnerId = rows.first['id'] as int;
           otherIds.clear();
           for (int i = 1; i < rows.length; i++) {
-            otherIds.add(rows[i]['id'] as int);
+            final isRowSaved =
+                ((rows[i]['isSaved'] as num?)?.toInt() ?? 0) == 1;
+            if (!isRowSaved) {
+              otherIds.add(rows[i]['id'] as int);
+            }
           }
         }
 
@@ -1548,7 +2084,7 @@ class DatabaseHelper {
           await db.update(
             'messages',
             {'mediaPath': null},
-            where: 'id = ?',
+            where: 'id = ? AND COALESCE(isSaved, 0) = 0',
             whereArgs: [id],
           );
         }
@@ -1569,29 +2105,36 @@ class DatabaseHelper {
       await db.execute('''
         UPDATE messages 
         SET mediaPath = NULL 
-        WHERE id IN (
-          SELECT m.id 
-          FROM messages m 
-          JOIN media_attachments a ON a.file_path = m.mediaPath 
-          WHERE a.sender_name IS NOT NULL 
-            AND a.sender_name != '' 
-            AND a.sender_name NOT LIKE '%.%' 
-            AND LOWER(TRIM(m.sender)) != LOWER(TRIM(a.sender_name)) 
-            AND LOWER(TRIM(m.senderName)) != LOWER(TRIM(a.sender_name))
-        )
+        WHERE COALESCE(isSaved, 0) = 0
+          AND id IN (
+            SELECT m.id 
+            FROM messages m 
+            JOIN media_attachments a ON a.file_path = m.mediaPath 
+            WHERE COALESCE(m.isSaved, 0) = 0
+              AND a.sender_name IS NOT NULL 
+              AND a.sender_name != '' 
+              AND a.sender_name NOT LIKE '%.%' 
+              AND LOWER(TRIM(m.sender)) != LOWER(TRIM(a.sender_name)) 
+              AND LOWER(TRIM(m.senderName)) != LOWER(TRIM(a.sender_name))
+          )
       ''');
 
-      // 3c. Unlink audio/voice notes where time delta is > 2 minutes (120,000 ms)
+      // 3c. Unlink audio/voice notes where time delta is > 3 minutes (180,000 ms),
+      // while preserving direct notification-extracted voice notes (wa_msgmedia_*)
+      // and user-saved messages (isSaved = 1).
       await db.execute('''
         UPDATE messages 
         SET mediaPath = NULL 
-        WHERE id IN (
-          SELECT m.id 
-          FROM messages m 
-          JOIN media_attachments a ON a.file_path = m.mediaPath 
-          WHERE (a.media_type = 'audio' OR m.mediaPath LIKE '%.opus')
-            AND ABS(m.timestamp - a.captured_at) > 120000
-        )
+        WHERE COALESCE(isSaved, 0) = 0
+          AND id IN (
+            SELECT m.id 
+            FROM messages m 
+            JOIN media_attachments a ON a.file_path = m.mediaPath 
+            WHERE COALESCE(m.isSaved, 0) = 0
+              AND (a.media_type = 'audio' OR m.mediaPath LIKE '%.opus')
+              AND m.mediaPath NOT LIKE '%wa_msgmedia_%'
+              AND ABS(m.timestamp - a.captured_at) > 180000
+          )
       ''');
 
       // 3d. Clear matched media_attachments where notification_id points to message with null mediaPath
@@ -1811,6 +2354,23 @@ class DatabaseHelper {
       'call_recordings',
       where: 'COALESCE(is_trashed, 0) = 1',
       orderBy: 'COALESCE(trashed_at, created_at) DESC',
+    );
+  }
+
+  /// Returns trashed call recordings whose `trashed_at` (or `created_at` fallback)
+  /// is at least [retention] old (default 24 hours).
+  Future<List<Map<String, dynamic>>> getExpiredTrashedCallRecordings({
+    Duration retention = const Duration(hours: 24),
+  }) async {
+    final db = await database;
+    await _ensureCallRecordingsExtraColumns(db);
+    final cutoffMs = DateTime.now().subtract(retention).millisecondsSinceEpoch;
+    return db.query(
+      'call_recordings',
+      where:
+          'COALESCE(is_trashed, 0) = 1 AND COALESCE(trashed_at, created_at) <= ?',
+      whereArgs: [cutoffMs],
+      orderBy: 'COALESCE(trashed_at, created_at) ASC',
     );
   }
 
@@ -2171,4 +2731,25 @@ class DatabaseHelper {
       'hourlyDistribution': hourlyDistribution,
     };
   }
+}
+
+class _DedupEntry {
+  final int id;
+  final String rawMessage;
+  final int timestamp;
+  String? mediaPath;
+  String? avatarPath;
+  int isSaved;
+  int isRead;
+  String? plainTrimmed;
+
+  _DedupEntry({
+    required this.id,
+    required this.rawMessage,
+    required this.timestamp,
+    this.mediaPath,
+    this.avatarPath,
+    this.isSaved = 0,
+    this.isRead = 0,
+  });
 }

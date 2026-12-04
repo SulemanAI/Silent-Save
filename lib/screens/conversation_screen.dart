@@ -399,7 +399,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                             style: const TextStyle(color: Colors.white),
                           ),
                           subtitle: Text(
-                            '${DateFormat('dd/MMM/yyyy').format(message.timestamp)} ${_formatMessageTime(message.timestamp)}',
+                            '${DateFormat('dd/MMM/yy').format(message.timestamp)} ${_formatMessageTime(message.timestamp)}',
                             style: TextStyle(color: Colors.grey.shade400),
                           ),
                           onTap: () {
@@ -508,6 +508,10 @@ class _ConversationScreenState extends State<ConversationScreen>
       seenTimestamps[key] = timestamps;
       return true;
     }).toList();
+
+    if (!_hasMore && _selectedSenders.isEmpty) {
+      _totalMessageCount = activeMessages.length;
+    }
 
     if (activeMessages.isEmpty) return;
 
@@ -854,6 +858,7 @@ class _ConversationScreenState extends State<ConversationScreen>
                                   secondary: _buildSenderAvatar(
                                     member,
                                     _getSenderColor(member),
+                                    heroTag: 'filter_sender_avatar_$member',
                                   ),
                                   title: Row(
                                     children: [
@@ -1020,6 +1025,27 @@ class _ConversationScreenState extends State<ConversationScreen>
     return colors[hash % colors.length];
   }
 
+  void _openAvatarViewer(String avatarPath, String heroTag) {
+    if (!File(avatarPath).existsSync()) return;
+    Navigator.of(context).push(
+      PageRouteBuilder(
+        opaque: false,
+        barrierColor: Colors.black.withValues(alpha: 0.92),
+        pageBuilder: (ctx, animation, _) {
+          return FadeTransition(
+            opacity: animation,
+            child: FullScreenMediaViewer(
+              paths: [avatarPath],
+              heroTags: [heroTag],
+              type: 'image',
+              reverseOrder: true,
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   // Build avatar widget with profile picture or fallback to letter/group icon
   Widget _buildAvatarWidget() {
     final bool hasAvatar =
@@ -1027,7 +1053,7 @@ class _ConversationScreenState extends State<ConversationScreen>
         _avatarPath!.isNotEmpty &&
         File(_avatarPath!).existsSync();
 
-    return Container(
+    final avatar = Container(
       width: 40,
       height: 40,
       decoration: BoxDecoration(
@@ -1066,6 +1092,15 @@ class _ConversationScreenState extends State<ConversationScreen>
                       ),
                     ),
             ),
+    );
+
+    if (!hasAvatar) return avatar;
+
+    final heroTag = 'chat_header_avatar_${widget.sender}_${widget.app}';
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => _openAvatarViewer(_avatarPath!, heroTag),
+      child: Hero(tag: heroTag, child: avatar),
     );
   }
 
@@ -1135,8 +1170,6 @@ class _ConversationScreenState extends State<ConversationScreen>
                         : '${mediaMsgs.length} media copied to clipboard')
                   : 'Failed to copy media to clipboard',
             ),
-            backgroundColor: Colors.grey.shade800,
-            behavior: SnackBarBehavior.floating,
           ),
         );
       }
@@ -1147,9 +1180,9 @@ class _ConversationScreenState extends State<ConversationScreen>
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('${selectedMsgs.length} messages copied'),
-            backgroundColor: Colors.grey.shade800,
-            behavior: SnackBarBehavior.floating,
+            content: Text(
+              '${selectedMsgs.length} message${selectedMsgs.length == 1 ? '' : 's'} copied',
+            ),
           ),
         );
       }
@@ -1180,7 +1213,6 @@ class _ConversationScreenState extends State<ConversationScreen>
                 ? '$updated message${updated == 1 ? '' : 's'} saved'
                 : '$updated message${updated == 1 ? '' : 's'} unsaved',
           ),
-          behavior: SnackBarBehavior.floating,
         ),
       );
     }
@@ -1197,7 +1229,6 @@ class _ConversationScreenState extends State<ConversationScreen>
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(shouldSave ? 'Message saved' : 'Message unsaved'),
-            behavior: SnackBarBehavior.floating,
           ),
         );
       }
@@ -1775,7 +1806,12 @@ class _ConversationScreenState extends State<ConversationScreen>
 
   // Build sender avatar widget — tries to load the sender's actual DP file,
   // falls back to letter initial if not available
-  Widget _buildSenderAvatar(String senderName, Color senderColor) {
+  Widget _buildSenderAvatar(
+    String senderName,
+    Color senderColor, {
+    String? heroTag,
+    bool enableTapToView = true,
+  }) {
     // Try to find sender-specific avatar file saved by native code
     if (_avatarsDir != null) {
       final appPrefix = widget.app.contains('whatsapp')
@@ -1792,7 +1828,7 @@ class _ConversationScreenState extends State<ConversationScreen>
       );
 
       if (avatarFile.existsSync()) {
-        return Container(
+        final avatarContainer = Container(
           width: 28,
           height: 28,
           decoration: BoxDecoration(
@@ -1810,6 +1846,17 @@ class _ConversationScreenState extends State<ConversationScreen>
               width: 1,
             ),
           ),
+        );
+
+        if (!enableTapToView) return avatarContainer;
+
+        final effectiveHeroTag = heroTag ?? 'sender_avatar_${senderName.hashCode}';
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => _openAvatarViewer(avatarFile.path, effectiveHeroTag),
+          child: heroTag != null
+              ? Hero(tag: heroTag, child: avatarContainer)
+              : avatarContainer,
         );
       }
     }
@@ -1988,8 +2035,6 @@ class _ConversationScreenState extends State<ConversationScreen>
                               ? 'Document copied to clipboard'
                               : 'Failed to copy document',
                         ),
-                        backgroundColor: Colors.grey.shade800,
-                        behavior: SnackBarBehavior.floating,
                         duration: const Duration(seconds: 2),
                       ),
                     );
@@ -2081,8 +2126,6 @@ class _ConversationScreenState extends State<ConversationScreen>
                                     ? '${mediaName[0].toUpperCase()}${mediaName.substring(1)} copied to clipboard'
                                     : 'Failed to copy',
                               ),
-                              backgroundColor: Colors.grey.shade800,
-                              behavior: SnackBarBehavior.floating,
                               duration: const Duration(seconds: 2),
                             ),
                           );
@@ -2126,11 +2169,9 @@ class _ConversationScreenState extends State<ConversationScreen>
                     );
                     Navigator.pop(ctx);
                     ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: const Text('Message text copied to clipboard'),
-                        backgroundColor: Colors.grey.shade800,
-                        behavior: SnackBarBehavior.floating,
-                        duration: const Duration(seconds: 2),
+                      const SnackBar(
+                        content: Text('Message text copied to clipboard'),
+                        duration: Duration(seconds: 2),
                       ),
                     );
                   },
@@ -2154,13 +2195,9 @@ class _ConversationScreenState extends State<ConversationScreen>
                       Clipboard.setData(ClipboardData(text: textToCopy));
                       Navigator.pop(ctx);
                       ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: const Text(
-                            'Message with sender info copied',
-                          ),
-                          backgroundColor: Colors.grey.shade800,
-                          behavior: SnackBarBehavior.floating,
-                          duration: const Duration(seconds: 2),
+                        const SnackBar(
+                          content: Text('Message with sender info copied'),
+                          duration: Duration(seconds: 2),
                         ),
                       );
                     },
@@ -2257,7 +2294,12 @@ class _ConversationScreenState extends State<ConversationScreen>
               padding: const EdgeInsets.only(left: 4, bottom: 6),
               child: Row(
                 children: [
-                  _buildSenderAvatar(senderName, senderColor),
+                  _buildSenderAvatar(
+                    senderName,
+                    senderColor,
+                    heroTag:
+                        'msg_sender_avatar_${message.id ?? message.timestamp.microsecondsSinceEpoch}',
+                  ),
                   const SizedBox(width: 8),
                   Text(
                     senderName,
@@ -2989,7 +3031,6 @@ class _ConversationScreenState extends State<ConversationScreen>
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Could not open file'),
-            behavior: SnackBarBehavior.floating,
           ),
         );
       }
@@ -2998,7 +3039,6 @@ class _ConversationScreenState extends State<ConversationScreen>
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Could not open file: $e'),
-            behavior: SnackBarBehavior.floating,
           ),
         );
       }
@@ -3023,7 +3063,6 @@ class _ConversationScreenState extends State<ConversationScreen>
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text('Video saved to Gallery'),
-              behavior: SnackBarBehavior.floating,
             ),
           );
         }
@@ -3038,7 +3077,6 @@ class _ConversationScreenState extends State<ConversationScreen>
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text('Audio saved to Downloads/SilentSave'),
-              behavior: SnackBarBehavior.floating,
             ),
           );
         }
@@ -3048,7 +3086,6 @@ class _ConversationScreenState extends State<ConversationScreen>
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text('Image saved to Gallery'),
-              behavior: SnackBarBehavior.floating,
             ),
           );
         }
@@ -3058,7 +3095,6 @@ class _ConversationScreenState extends State<ConversationScreen>
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Error saving media: $e'),
-            behavior: SnackBarBehavior.floating,
           ),
         );
       }
@@ -3089,18 +3125,16 @@ class _ConversationScreenState extends State<ConversationScreen>
           SnackBar(
             content: Row(
               children: [
-                Icon(info.icon, color: Colors.white70, size: 16),
+                Icon(info.icon, color: Colors.black87, size: 16),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     text,
-                    style: const TextStyle(fontSize: 13, color: Colors.white),
+                    style: const TextStyle(fontSize: 13, color: Colors.black87),
                   ),
                 ),
               ],
             ),
-            backgroundColor: Colors.grey.shade800,
-            behavior: SnackBarBehavior.floating,
             duration: const Duration(seconds: 4),
           ),
         );

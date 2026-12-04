@@ -546,7 +546,7 @@ class _StatsScreenState extends State<StatsScreen> {
                           final date = _messagesPerDay[idx]['date'] as DateTime;
                           final label = _selectedDays <= 7
                               ? DateFormat('EEE').format(date)
-                              : DateFormat('M/d').format(date);
+                              : DateFormat('d/MMM').format(date);
                           return Padding(
                             padding: const EdgeInsets.only(top: 6),
                             child: Text(

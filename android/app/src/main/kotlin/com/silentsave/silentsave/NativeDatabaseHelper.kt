@@ -47,7 +47,13 @@ class NativeDatabaseHelper private constructor(context: Context) {
 
     // Store application context for potential DB reopen after OEM process kill/restart
     private val appContext: Context = context.applicationContext
+    @Volatile
     private var db: SQLiteDatabase
+    // Dedicated locks isolate DB lifecycle reopening from media matching and call recordings,
+    // eliminating AB-BA lock inversions with SQLite's connection pool lock.
+    private val dbOpenLock = Any()
+    private val mediaMatchLock = Any()
+    private val callRecordingLock = Any()
 
     init {
         // Ensure the databases directory exists (handles first-run-before-Flutter scenario)
@@ -99,27 +105,31 @@ class NativeDatabaseHelper private constructor(context: Context) {
      * This method catches that scenario and transparently reopens the connection.
      * It is synchronized to prevent two threads racing to reopen simultaneously.
      */
-    @Synchronized
     private fun safeDb(): SQLiteDatabase {
-        return try {
-            if (db.isOpen) {
-                db
+        val current = db
+        if (current.isOpen) return current
+        return synchronized(dbOpenLock) {
+            val again = db
+            if (again.isOpen) {
+                again
             } else {
-                Log.w(TAG, "Database was closed (OEM kill?). Reopening...")
-                db = openDatabase()
-                ensureSchema()
-                Log.i(TAG, "Database successfully reopened")
-                db
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "safeDb() reopen failed: ${e.message}. Attempting fresh open...")
-            try {
-                db = openDatabase()
-                ensureSchema()
-                db
-            } catch (e2: Exception) {
-                Log.e(TAG, "safeDb() fatal: ${e2.message}")
-                db // last resort: return whatever we have
+                try {
+                    Log.w(TAG, "Database was closed (OEM kill?). Reopening...")
+                    db = openDatabase()
+                    ensureSchema()
+                    Log.i(TAG, "Database successfully reopened")
+                    db
+                } catch (e: Exception) {
+                    Log.e(TAG, "safeDb() reopen failed: ${e.message}. Attempting fresh open...")
+                    try {
+                        db = openDatabase()
+                        ensureSchema()
+                        db
+                    } catch (e2: Exception) {
+                        Log.e(TAG, "safeDb() fatal: ${e2.message}")
+                        db // last resort: return whatever we have
+                    }
+                }
             }
         }
     }
@@ -347,13 +357,14 @@ class NativeDatabaseHelper private constructor(context: Context) {
         senderName: String,
         isGroupChat: Boolean,
         avatarPath: String? = null,
-        mediaPath: String? = null
+        mediaPath: String? = null,
+        existingDb: SQLiteDatabase? = null
     ): Long {
         try {
             val cleanSender = sender.trim()
             val cleanMessage = message.trim()
             val dedupWindowMs = 2000L // ±2 seconds, matches Flutter's window
-            val database = safeDb() // Use resilient connection
+            val database = existingDb ?: safeDb() // Use existing transaction DB or resilient connection
 
             // Dedup check: same sender + app + message within ±2s (trimmed to match Dart's sanitizeText(text.trim()))
             val isDuplicate = database.query(
@@ -372,7 +383,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 // Not a new message — but if it has media and the existing row doesn't,
                 // update the existing row's mediaPath
                 if (mediaPath != null) {
-                    updateMediaPathIfMissing(cleanSender, app, cleanMessage, timestampMs, dedupWindowMs, mediaPath)
+                    updateMediaPathIfMissing(cleanSender, app, cleanMessage, timestampMs, dedupWindowMs, mediaPath, existingDb = database)
                 }
                 return -1L
             }
@@ -403,7 +414,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 }
                 val canCheckWaitingMedia = (mediaPath == null || (isVideoPlaceholder && (mediaPath.endsWith(".jpg", ignoreCase = true) || mediaPath.endsWith(".jpeg", ignoreCase = true) || mediaPath.endsWith(".png", ignoreCase = true))))
                 if (canCheckWaitingMedia && isMediaPlaceholderText(message) && app.contains("whatsapp")) {
-                    linkWaitingMediaToMessage(rowId, sender, senderName, message, timestampMs)
+                    linkWaitingMediaToMessage(rowId, sender, senderName, message, timestampMs, existingDb = database)
                 }
                 MainActivity.notifyFlutterMessageOrMediaUpdated()
             }
@@ -433,18 +444,24 @@ class NativeDatabaseHelper private constructor(context: Context) {
             return false
         }
         if (lower == "voice call" || lower == "video call" || lower == "group call") return false
+
+        // Strip WhatsApp view-once prefixes (e.g. "① Voice message", "1️⃣ Photo", "View once voice message")
+        val normalized = lower
+            .replace(Regex("""^(?:①\s*|1\uFE0F?\u20E3\s*|view\s+once\s+)+"""), "")
+            .trim()
+        if (normalized.isEmpty()) return true
         
         // Exact WhatsApp notification labels (WhatsApp uses these when sending media without caption)
         val exactLabels = setOf(
-            "photo", "image", "voice message", "voice note", "video message",
+            "photo", "image", "video", "audio", "document", "voice message", "voice note", "video message",
             "sticker", "gif", "contact card", "location", "live location",
             "photo omitted", "video omitted", "audio omitted", "voice message omitted", "sticker omitted", "document omitted",
             "sent a photo", "sent a video", "sent a picture", "sent an audio", "sent a voice message", "sent a document", "sent a sticker", "sent a gif"
         )
-        if (exactLabels.contains(lower)) return true
+        if (exactLabels.contains(normalized)) return true
 
-        if (lower.startsWith("sent a ") || lower.startsWith("sent an ")) {
-            val rest = lower.substringAfter("sent a").substringAfter("sent an").trim()
+        if (normalized.startsWith("sent a ") || normalized.startsWith("sent an ")) {
+            val rest = normalized.substringAfter("sent a").substringAfter("sent an").trim()
             if (rest.contains("photo") || rest.contains("video") || rest.contains("image") ||
                 rest.contains("voice") || rest.contains("audio") || rest.contains("document") ||
                 rest.contains("sticker") || rest.contains("gif") || rest.contains("picture")) {
@@ -453,30 +470,46 @@ class NativeDatabaseHelper private constructor(context: Context) {
         }
 
         // Media emoji prefixes
-        if (lower.startsWith("📷") || lower.startsWith("🖼") || lower.startsWith("📹") ||
-            lower.startsWith("🎥") || lower.startsWith("🎞") || lower.startsWith("🎤") ||
-            lower.startsWith("🎙") || lower.startsWith("🎵") || lower.startsWith("📄") ||
-            lower.startsWith("📎")) {
+        if (normalized.startsWith("📷") || normalized.startsWith("🖼") || normalized.startsWith("📹") ||
+            normalized.startsWith("🎥") || normalized.startsWith("🎞") || normalized.startsWith("🎤") ||
+            normalized.startsWith("🎙") || normalized.startsWith("🎵") || normalized.startsWith("📄") ||
+            normalized.startsWith("📎")) {
             return true
         }
 
         // Internal WhatsApp filename prefixes
-        if (lower.startsWith("ptt-") || lower.startsWith("aud-") || lower.startsWith("vid-") ||
-            lower.startsWith("doc-") || lower.startsWith("stk-") || lower.startsWith("img-")) {
+        if (normalized.startsWith("ptt-") || normalized.startsWith("aud-") || normalized.startsWith("vid-") ||
+            normalized.startsWith("doc-") || normalized.startsWith("stk-") || normalized.startsWith("img-")) {
             return true
         }
 
         // WhatsApp duration tags: e.g. "🎤 Voice message (0:02)" or "Voice message (0:02)" or "Video (0:05)"
-        if (Regex("""^[🎤🎙]\s*(?:voice|audio)?\s*(?:message|note)?(?:\s*\(\d+:\d+\))?$""").matches(lower)) return true
-        if (Regex("""^voice\s+(?:message|note)(?:\s*\(\d+:\d+\))?$""").matches(lower)) return true
-        if (Regex("""^(?:voice|audio)\s*\(\d+:\d+\)$""").matches(lower)) return true
-        if (Regex("""^[🎥📹]\s*video(?:\s*\(\d+:\d+\))?$""").matches(lower)) return true
-        if (Regex("""^video\s*\(\d+:\d+\)$""").matches(lower)) return true
+        if (Regex("""^[🎤🎙]\s*(?:voice|audio)?\s*(?:message|note)?(?:\s*\(\d+:\d+\))?$""").matches(normalized)) return true
+        if (Regex("""^voice\s+(?:message|note)(?:\s*\(\d+:\d+\))?$""").matches(normalized)) return true
+        if (Regex("""^(?:voice|audio)\s*\(\d+:\d+\)$""").matches(normalized)) return true
+        if (Regex("""^[🎥📹]\s*video(?:\s*\(\d+:\d+\))?$""").matches(normalized)) return true
+        if (Regex("""^video\s*\(\d+:\d+\)$""").matches(normalized)) return true
 
         // Document extensions at the end of filename
-        if (Regex("""\.(pdf|docx?|xlsx?|pptx?|txt|zip|rar|csv)$""").containsMatchIn(lower)) return true
+        if (Regex("""\.(pdf|docx?|xlsx?|pptx?|txt|zip|rar|csv)$""").containsMatchIn(normalized)) return true
 
         return false
+    }
+
+    /**
+     * Heuristic check for AES-CBC base64 ciphertext written by Flutter's EncryptionService,
+     * so native SQLite cleanup never falsely unlinks audio from encrypted message rows.
+     */
+    private fun looksLikeEncryptedBase64(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.length < 24 || trimmed.length % 4 != 0) return false
+        if (!Regex("""^[A-Za-z0-9+/]+={0,2}$""").matches(trimmed)) return false
+        return try {
+            val decoded = android.util.Base64.decode(trimmed, android.util.Base64.DEFAULT)
+            decoded.size >= 16 && decoded.size % 16 == 0
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /**
@@ -538,12 +571,15 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 // 1d. Clear audio mediaPath on messages that have text that is NOT an audio placeholder
                 // (e.g. "Voice note ka masla he", "Send me a voice note", "Tu bata", etc.)
                 // WhatsApp voice notes (.opus, .m4a, .mp3, etc.) NEVER carry text captions.
+                // Preserve direct notification-extracted files (wa_msgmedia_*) and encrypted ciphertext rows.
                 try {
                     val audioUnlinkIds = mutableListOf<Long>()
                     database.rawQuery("""
                         SELECT id, message, mediaPath FROM messages 
                         WHERE app LIKE '%whatsapp%' 
+                          AND COALESCE(isSaved, 0) = 0
                           AND mediaPath IS NOT NULL AND mediaPath != ''
+                          AND mediaPath NOT LIKE '%wa_msgmedia_%'
                           AND (
                               LOWER(mediaPath) LIKE '%.opus' 
                               OR LOWER(mediaPath) LIKE '%.m4a' 
@@ -556,13 +592,13 @@ class NativeDatabaseHelper private constructor(context: Context) {
                         while (audioCur.moveToNext()) {
                             val mId = audioCur.getLong(0)
                             val mText = audioCur.getString(1) ?: ""
-                            if (!isMediaPlaceholderText(mText)) {
+                            if (!looksLikeEncryptedBase64(mText) && !isMediaPlaceholderText(mText)) {
                                 audioUnlinkIds.add(mId)
                             }
                         }
                     }
                     for (id in audioUnlinkIds) {
-                        database.execSQL("UPDATE messages SET mediaPath = NULL WHERE id = ?", arrayOf(id.toString()))
+                        database.execSQL("UPDATE messages SET mediaPath = NULL WHERE id = ? AND COALESCE(isSaved, 0) = 0", arrayOf(id.toString()))
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Error cleaning erroneously linked audio messages: ${e.message}")
@@ -584,15 +620,16 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 }
 
                 for (path in duplicatePaths) {
-                    val rows = mutableListOf<Triple<Long, String, Long>>()
+                    // Track (id, message, isSaved) preserving COALESCE(isSaved, 0) DESC order
+                    val rows = mutableListOf<Triple<Long, String, Int>>()
                     database.rawQuery("""
-                        SELECT id, message, timestamp 
+                        SELECT id, message, COALESCE(isSaved, 0) as savedFlag
                         FROM messages 
                         WHERE mediaPath = ? 
-                        ORDER BY timestamp ASC
+                        ORDER BY COALESCE(isSaved, 0) DESC, timestamp ASC
                     """.trimIndent(), arrayOf(path)).use { msgCursor ->
                         while (msgCursor.moveToNext()) {
-                            rows.add(Triple(msgCursor.getLong(0), msgCursor.getString(1) ?: "", msgCursor.getLong(2)))
+                            rows.add(Triple(msgCursor.getLong(0), msgCursor.getString(1) ?: "", msgCursor.getInt(2)))
                         }
                     }
 
@@ -600,9 +637,10 @@ class NativeDatabaseHelper private constructor(context: Context) {
                     val otherIds = mutableListOf<Long>()
 
                     for (row in rows) {
-                        if (winnerId == null && isMediaPlaceholderText(row.second)) {
+                        val isRowSaved = row.third == 1
+                        if (winnerId == null && (isRowSaved || isMediaPlaceholderText(row.second))) {
                             winnerId = row.first
-                        } else {
+                        } else if (!isRowSaved) {
                             otherIds.add(row.first)
                         }
                     }
@@ -611,12 +649,14 @@ class NativeDatabaseHelper private constructor(context: Context) {
                         winnerId = rows.first().first
                         otherIds.clear()
                         for (i in 1 until rows.size) {
-                            otherIds.add(rows[i].first)
+                            if (rows[i].third != 1) {
+                                otherIds.add(rows[i].first)
+                            }
                         }
                     }
 
                     for (id in otherIds) {
-                        database.execSQL("UPDATE messages SET mediaPath = NULL WHERE id = ?", arrayOf(id.toString()))
+                        database.execSQL("UPDATE messages SET mediaPath = NULL WHERE id = ? AND COALESCE(isSaved, 0) = 0", arrayOf(id.toString()))
                     }
                 }
 
@@ -635,29 +675,36 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 database.execSQL("""
                     UPDATE messages 
                     SET mediaPath = NULL 
-                    WHERE id IN (
-                        SELECT m.id 
-                        FROM messages m 
-                        JOIN media_attachments a ON a.file_path = m.mediaPath 
-                        WHERE a.sender_name IS NOT NULL 
-                          AND a.sender_name != '' 
-                          AND a.sender_name NOT LIKE '%.%' 
-                          AND LOWER(TRIM(m.sender)) != LOWER(TRIM(a.sender_name)) 
-                          AND LOWER(TRIM(m.senderName)) != LOWER(TRIM(a.sender_name))
-                    )
+                    WHERE COALESCE(isSaved, 0) = 0
+                      AND id IN (
+                          SELECT m.id 
+                          FROM messages m 
+                          JOIN media_attachments a ON a.file_path = m.mediaPath 
+                          WHERE COALESCE(m.isSaved, 0) = 0
+                            AND a.sender_name IS NOT NULL 
+                            AND a.sender_name != '' 
+                            AND a.sender_name NOT LIKE '%.%' 
+                            AND LOWER(TRIM(m.sender)) != LOWER(TRIM(a.sender_name)) 
+                            AND LOWER(TRIM(m.senderName)) != LOWER(TRIM(a.sender_name))
+                      )
                 """.trimIndent())
 
-                // 5. Unlink audio/voice notes where time delta is > 2 minutes (120,000 ms)
+                // 5. Unlink audio/voice notes where time delta is > 3 minutes (180,000 ms),
+                // matching matchAndLinkMedia's window while preserving notification-extracted files
+                // and user-saved messages (isSaved = 1).
                 database.execSQL("""
                     UPDATE messages 
                     SET mediaPath = NULL 
-                    WHERE id IN (
-                        SELECT m.id 
-                        FROM messages m 
-                        JOIN media_attachments a ON a.file_path = m.mediaPath 
-                        WHERE (a.media_type = 'audio' OR m.mediaPath LIKE '%.opus')
-                          AND ABS(m.timestamp - a.captured_at) > 120000
-                    )
+                    WHERE COALESCE(isSaved, 0) = 0
+                      AND id IN (
+                          SELECT m.id 
+                          FROM messages m 
+                          JOIN media_attachments a ON a.file_path = m.mediaPath 
+                          WHERE COALESCE(m.isSaved, 0) = 0
+                            AND (a.media_type = 'audio' OR m.mediaPath LIKE '%.opus')
+                            AND m.mediaPath NOT LIKE '%wa_msgmedia_%'
+                            AND ABS(m.timestamp - a.captured_at) > 180000
+                      )
                 """.trimIndent())
 
                 // 6. Reset matched flag on unlinked media_attachments
@@ -863,7 +910,8 @@ class NativeDatabaseHelper private constructor(context: Context) {
                         senderName = msg["senderName"] as? String ?: "",
                         isGroupChat = msg["isGroupChat"] as? Boolean ?: false,
                         avatarPath = msg["avatarPath"] as? String,
-                        mediaPath = msg["mediaPath"] as? String
+                        mediaPath = msg["mediaPath"] as? String,
+                        existingDb = database
                     )
                     insertedIds.add(result)
                     if (result > 0) insertedCount++
@@ -890,13 +938,14 @@ class NativeDatabaseHelper private constructor(context: Context) {
      */
     private fun updateMediaPathIfMissing(
         sender: String, app: String, message: String,
-        timestampMs: Long, windowMs: Long, mediaPath: String
+        timestampMs: Long, windowMs: Long, mediaPath: String,
+        existingDb: SQLiteDatabase? = null
     ) {
         try {
             val effectiveWindow = maxOf(windowMs, 60_000L) // Allow up to 60s for double-post arrival
             val start = timestampMs - effectiveWindow
             val end = timestampMs + effectiveWindow
-            val database = safeDb()
+            val database = existingDb ?: safeDb()
             val values = ContentValues().apply {
                 put("mediaPath", mediaPath)
             }
@@ -936,7 +985,14 @@ class NativeDatabaseHelper private constructor(context: Context) {
      * Enforces strict media type matching and sender matching, completely rejecting
      * plain text messages.
      */
-    private fun linkWaitingMediaToMessage(messageId: Long, sender: String, senderName: String, messageText: String, timestampMs: Long) {
+    private fun linkWaitingMediaToMessage(
+        messageId: Long,
+        sender: String,
+        senderName: String,
+        messageText: String,
+        timestampMs: Long,
+        existingDb: SQLiteDatabase? = null
+    ) {
         try {
             // ── CALL NOTIFICATION GUARD ─────────────────────────────────
             // If the message text is a call notification, NEVER link media to it.
@@ -950,7 +1006,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
             val now = System.currentTimeMillis()
             val windowStart = minOf(timestampMs, now) - 24 * 60 * 60 * 1000L // 24 hours
             val windowEnd = maxOf(timestampMs, now) + 60_000L // 1 min future buffer for clock skew
-            val database = safeDb() // Use resilient connection for the whole linking operation
+            val database = existingDb ?: safeDb() // Use existing transaction DB or resilient connection
             val cursor = database.rawQuery(
                 """
                 SELECT id, media_type, file_path, captured_at, sender_name 
@@ -1115,7 +1171,6 @@ class NativeDatabaseHelper private constructor(context: Context) {
      * 
      * Returns true if successfully matched and linked.
      */
-    @Synchronized
     fun matchAndLinkMedia(
         fileName: String,
         mediaPath: String,
@@ -1125,12 +1180,13 @@ class NativeDatabaseHelper private constructor(context: Context) {
         fileSizeBytes: Long,
         targetSender: String? = null
     ): Boolean {
-        try {
-            // Strict 1-to-1 Uniqueness: If mediaPath is already assigned, do NOT assign again!
-            if (isMediaAlreadyLinked(mediaPath)) {
-                Log.d(TAG, "mediaPath $mediaPath is already linked. Skipping duplicate linking.")
-                return true
-            }
+        return synchronized(mediaMatchLock) {
+            try {
+                // Strict 1-to-1 Uniqueness: If mediaPath is already assigned, do NOT assign again!
+                if (isMediaAlreadyLinked(mediaPath)) {
+                    Log.d(TAG, "mediaPath $mediaPath is already linked. Skipping duplicate linking.")
+                    return true
+                }
 
             // ─────────────────────────────────────────────────────────────────────────────────
             // The no-sender fallback can now safely auto-link only when a single valid candidate
@@ -1383,10 +1439,11 @@ class NativeDatabaseHelper private constructor(context: Context) {
                     Log.d(TAG, "Failed to record waiting attachment: ${e.message}")
                 }
             }
-            return false
+            false
         } catch (e: Exception) {
             Log.e(TAG, "matchAndLinkMedia error: ${e.message}")
-            return false
+            false
+        }
         }
     }
 
@@ -1446,10 +1503,58 @@ class NativeDatabaseHelper private constructor(context: Context) {
         return false
     }
 
+    private fun addPathVariants(target: MutableSet<String>, rawPath: String?) {
+        if (rawPath.isNullOrBlank()) return
+        target.add(rawPath)
+        val file = File(rawPath)
+        target.add(file.absolutePath)
+        try {
+            if (file.exists()) {
+                target.add(file.canonicalPath)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun isPathInSet(rawPath: String?, pathSet: Set<String>): Boolean {
+        if (rawPath.isNullOrBlank()) return false
+        if (rawPath in pathSet) return true
+        val file = File(rawPath)
+        if (file.absolutePath in pathSet) return true
+        return try {
+            file.exists() && file.canonicalPath in pathSet
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Collects all file paths (including `/data/data` vs `/data/user/0` canonical forms)
+     * belonging to user-saved messages (`isSaved = 1`) via either `messages.mediaPath`
+     * or `media_attachments.notification_id`.
+     */
+    private fun collectProtectedSavedPaths(database: SQLiteDatabase): Set<String> {
+        val protectedPaths = HashSet<String>()
+        database.rawQuery(
+            """
+            SELECT mediaPath AS path FROM messages WHERE isSaved = 1 AND mediaPath IS NOT NULL AND mediaPath != ''
+            UNION
+            SELECT ma.file_path AS path FROM media_attachments ma
+            JOIN messages m ON ma.notification_id = m.id
+            WHERE m.isSaved = 1 AND ma.file_path IS NOT NULL AND ma.file_path != ''
+            """.trimIndent(),
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                addPathVariants(protectedPaths, c.getString(0))
+            }
+        }
+        return protectedPaths
+    }
+
     /**
      * Rolling cache cleanup for media_attachments:
      * - Removes unmatched temporary media files older than maxAgeMs (default: 7 days)
-     * - Preserves 100% of messages and media linked to messages (mediaPath)
+     * - Preserves 100% of messages and media linked to messages (mediaPath) or saved messages
      * - Removes orphaned/empty 0-byte or .tmp files from media_attachments directory
      * This keeps disk and resident memory within safe limits, avoiding OEM watchdog kills.
      */
@@ -1459,6 +1564,16 @@ class NativeDatabaseHelper private constructor(context: Context) {
             val database = safeDb()
             val cutoff = System.currentTimeMillis() - maxAgeMs
 
+            val protectedPaths = collectProtectedSavedPaths(database).toMutableSet()
+            database.rawQuery(
+                "SELECT mediaPath FROM messages WHERE mediaPath IS NOT NULL AND mediaPath != ''",
+                null
+            ).use { c ->
+                while (c.moveToNext()) {
+                    addPathVariants(protectedPaths, c.getString(0))
+                }
+            }
+
             // 1. Find unmatched media older than cutoff
             val stalePaths = mutableListOf<Pair<Long, String>>()
             database.rawQuery("""
@@ -1466,6 +1581,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 FROM media_attachments 
                 WHERE matched = 0 
                   AND captured_at < $cutoff
+                  AND (notification_id IS NULL OR notification_id NOT IN (SELECT id FROM messages WHERE isSaved = 1))
             """.trimIndent(), null).use { cursor ->
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(0)
@@ -1475,13 +1591,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
             }
 
             for ((id, path) in stalePaths) {
-                // Ensure this path is NOT currently linked to any saved message
-                val isLinked = database.rawQuery(
-                    "SELECT id FROM messages WHERE mediaPath = ? LIMIT 1",
-                    arrayOf(path)
-                ).use { it.moveToFirst() }
-
-                if (!isLinked) {
+                if (!isPathInSet(path, protectedPaths)) {
                     try {
                         val file = File(path)
                         if (file.exists()) {
@@ -1523,17 +1633,28 @@ class NativeDatabaseHelper private constructor(context: Context) {
             val database = safeDb()
             val cutoff = System.currentTimeMillis() - maxAgeMs
 
-            // Paths protected because the user saved the owning message
-            val protectedPaths = HashSet<String>()
+            // Paths protected because the user saved the owning message (raw + canonical)
+            val protectedPaths = collectProtectedSavedPaths(database).toMutableSet()
+
+            // Also protect files linked to active non-expired messages (timestamp >= cutoff)
             database.rawQuery(
-                "SELECT mediaPath FROM messages WHERE isSaved = 1 AND mediaPath IS NOT NULL AND mediaPath != ''",
-                null
-            ).use { c -> while (c.moveToNext()) c.getString(0)?.let { protectedPaths.add(it) } }
+                "SELECT mediaPath FROM messages WHERE isDeleted = 0 AND timestamp >= ? AND mediaPath IS NOT NULL AND mediaPath != ''",
+                arrayOf(cutoff.toString())
+            ).use { c ->
+                while (c.moveToNext()) {
+                    addPathVariants(protectedPaths, c.getString(0))
+                }
+            }
 
             // 1. DB-tracked attachments older than cutoff
             val expired = mutableListOf<Pair<Long, String>>()
             database.rawQuery(
-                "SELECT id, file_path FROM media_attachments WHERE captured_at < $cutoff", null
+                """
+                SELECT id, file_path FROM media_attachments
+                WHERE captured_at < $cutoff
+                  AND (notification_id IS NULL OR notification_id NOT IN (SELECT id FROM messages WHERE isSaved = 1))
+                """.trimIndent(),
+                null
             ).use { c ->
                 while (c.moveToNext()) {
                     val path = c.getString(1) ?: continue
@@ -1541,19 +1662,19 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 }
             }
             for ((id, path) in expired) {
-                if (path in protectedPaths) continue
+                if (isPathInSet(path, protectedPaths)) continue
                 try { File(path).takeIf { it.exists() }?.delete() } catch (_: Exception) {}
-                database.execSQL("UPDATE messages SET mediaPath = NULL WHERE mediaPath = ? AND isSaved = 0", arrayOf(path))
+                database.execSQL("UPDATE messages SET mediaPath = NULL WHERE mediaPath = ? AND COALESCE(isSaved, 0) = 0", arrayOf(path))
                 database.execSQL("DELETE FROM media_attachments WHERE id = ?", arrayOf(id.toString()))
                 removed++
             }
 
             // 2. Stray files on disk (no DB row / lost row) older than cutoff
-            for (dirName in listOf("media_attachments", "media")) {
+            for (dirName in listOf("media_attachments", "media", "saved_media")) {
                 val dir = File(appContext.filesDir, dirName)
                 if (!dir.isDirectory) continue
                 dir.listFiles()?.forEach { f ->
-                    if (f.isFile && f.lastModified() < cutoff && f.absolutePath !in protectedPaths) {
+                    if (f.isFile && f.lastModified() < cutoff && !isPathInSet(f.absolutePath, protectedPaths)) {
                         if (f.delete()) removed++
                     }
                 }
@@ -1602,118 +1723,149 @@ class NativeDatabaseHelper private constructor(context: Context) {
      * Preserves existing [audioSource], [isPartial], and [backupSynced] flags when
      * reconciling externally discovered MediaStore entries.
      */
-    @Synchronized
     fun upsertCallRecording(
         entity: com.silentsave.silentsave.callrecorder.CallRecordingEntity,
         preserveExistingMetadata: Boolean = false
     ): com.silentsave.silentsave.callrecorder.CallRecordingEntity {
-        return try {
-            val database = safeDb()
-            var existingId: Long? = null
-            var existingAudioSource: String? = null
-            var existingIsPartial = 0
-            var existingBackupSynced = 0
-            var existingNote: String? = null
-            var existingIsTrashed = 0
-            var existingTrashedAt: Long? = null
+        return synchronized(callRecordingLock) {
+            try {
+                val database = safeDb()
+                var existingId: Long? = null
+                var existingAudioSource: String? = null
+                var existingIsPartial = 0
+                var existingBackupSynced = 0
+                var existingNote: String? = null
+                var existingIsTrashed = 0
+                var existingTrashedAt: Long? = null
 
+                database.query(
+                    "call_recordings",
+                    arrayOf("id", "audio_source", "is_partial", "backup_synced", "note", "is_trashed", "trashed_at"),
+                    "media_uri = ?",
+                    arrayOf(entity.mediaUri),
+                    null, null, null, "1"
+                ).use { cur ->
+                    if (cur.moveToFirst()) {
+                        existingId = cur.getLong(0)
+                        existingAudioSource = cur.getString(1)
+                        existingIsPartial = cur.getInt(2)
+                        existingBackupSynced = cur.getInt(3)
+                        existingNote = cur.getString(4)
+                        existingIsTrashed = cur.getInt(5)
+                        existingTrashedAt = if (cur.isNull(6)) null else cur.getLong(6)
+                    }
+                }
+
+                val finalAudioSource = if (preserveExistingMetadata && !existingAudioSource.isNullOrBlank()) {
+                    existingAudioSource!!
+                } else {
+                    entity.audioSource.wireValue
+                }
+                val finalIsPartial = if (preserveExistingMetadata && existingId != null) {
+                    existingIsPartial
+                } else {
+                    if (entity.isPartial) 1 else 0
+                }
+                val finalBackupSynced = if (preserveExistingMetadata && existingId != null) {
+                    existingBackupSynced
+                } else {
+                    if (entity.backupSynced) 1 else 0
+                }
+                val finalNote = if (preserveExistingMetadata && existingId != null) {
+                    existingNote
+                } else {
+                    entity.note ?: existingNote
+                }
+                val finalIsTrashed = if (preserveExistingMetadata && existingId != null) {
+                    existingIsTrashed
+                } else {
+                    if (entity.isTrashed) 1 else 0
+                }
+                val finalTrashedAt = if (preserveExistingMetadata && existingId != null) {
+                    existingTrashedAt
+                } else {
+                    entity.trashedAtMs ?: existingTrashedAt
+                }
+
+                val values = ContentValues().apply {
+                    if (entity.mediaStoreId != null) put("media_store_id", entity.mediaStoreId)
+                    put("media_uri", entity.mediaUri)
+                    if (entity.filePath != null) put("file_path", entity.filePath)
+                    put("display_name", entity.displayName)
+                    put("mode", entity.mode.wireValue)
+                    put("audio_source", finalAudioSource)
+                    put("mime_type", entity.mimeType)
+                    put("duration_ms", entity.durationMs)
+                    put("size_bytes", entity.sizeBytes)
+                    put("created_at", entity.createdAtMs)
+                    put("is_partial", finalIsPartial)
+                    put("backup_synced", finalBackupSynced)
+                    if (finalNote != null) put("note", finalNote)
+                    put("is_trashed", finalIsTrashed)
+                    if (finalTrashedAt != null) put("trashed_at", finalTrashedAt)
+                }
+
+                val finalId = if (existingId != null) {
+                    database.update(
+                        "call_recordings",
+                        values,
+                        "id = ?",
+                        arrayOf(existingId.toString())
+                    )
+                    existingId!!
+                } else {
+                    database.insertWithOnConflict(
+                        "call_recordings",
+                        null,
+                        values,
+                        SQLiteDatabase.CONFLICT_REPLACE
+                    )
+                }
+
+                entity.copy(
+                    id = if (finalId > 0) finalId else entity.id,
+                    audioSource = com.silentsave.silentsave.callrecorder.AudioSourceOption.fromWire(finalAudioSource),
+                    isPartial = finalIsPartial == 1,
+                    backupSynced = finalBackupSynced == 1,
+                    note = finalNote,
+                    isTrashed = finalIsTrashed == 1,
+                    trashedAtMs = finalTrashedAt
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "upsertCallRecording error: ${e.message}")
+                entity
+            }
+        }
+    }
+
+    /**
+     * Fetch trashed call recordings whose `trashed_at` (or `created_at` fallback)
+     * is at least [maxAgeMs] old (default 24 hours).
+     */
+    fun getExpiredTrashedCallRecordings(
+        maxAgeMs: Long = 24L * 60 * 60 * 1000L
+    ): List<com.silentsave.silentsave.callrecorder.CallRecordingEntity> {
+        val result = mutableListOf<com.silentsave.silentsave.callrecorder.CallRecordingEntity>()
+        try {
+            val database = safeDb()
+            val cutoffMs = System.currentTimeMillis() - maxAgeMs
             database.query(
                 "call_recordings",
-                arrayOf("id", "audio_source", "is_partial", "backup_synced", "note", "is_trashed", "trashed_at"),
-                "media_uri = ?",
-                arrayOf(entity.mediaUri),
-                null, null, null, "1"
+                null,
+                "COALESCE(is_trashed, 0) = 1 AND COALESCE(trashed_at, created_at) <= ?",
+                arrayOf(cutoffMs.toString()),
+                null,
+                null,
+                "COALESCE(trashed_at, created_at) ASC"
             ).use { cur ->
-                if (cur.moveToFirst()) {
-                    existingId = cur.getLong(0)
-                    existingAudioSource = cur.getString(1)
-                    existingIsPartial = cur.getInt(2)
-                    existingBackupSynced = cur.getInt(3)
-                    existingNote = cur.getString(4)
-                    existingIsTrashed = cur.getInt(5)
-                    existingTrashedAt = if (cur.isNull(6)) null else cur.getLong(6)
+                while (cur.moveToNext()) {
+                    result.add(readCallRecordingRow(cur))
                 }
             }
-
-            val finalAudioSource = if (preserveExistingMetadata && !existingAudioSource.isNullOrBlank()) {
-                existingAudioSource!!
-            } else {
-                entity.audioSource.wireValue
-            }
-            val finalIsPartial = if (preserveExistingMetadata && existingId != null) {
-                existingIsPartial
-            } else {
-                if (entity.isPartial) 1 else 0
-            }
-            val finalBackupSynced = if (preserveExistingMetadata && existingId != null) {
-                existingBackupSynced
-            } else {
-                if (entity.backupSynced) 1 else 0
-            }
-            val finalNote = if (preserveExistingMetadata && existingId != null) {
-                existingNote
-            } else {
-                entity.note ?: existingNote
-            }
-            val finalIsTrashed = if (preserveExistingMetadata && existingId != null) {
-                existingIsTrashed
-            } else {
-                if (entity.isTrashed) 1 else 0
-            }
-            val finalTrashedAt = if (preserveExistingMetadata && existingId != null) {
-                existingTrashedAt
-            } else {
-                entity.trashedAtMs ?: existingTrashedAt
-            }
-
-            val values = ContentValues().apply {
-                if (entity.mediaStoreId != null) put("media_store_id", entity.mediaStoreId)
-                put("media_uri", entity.mediaUri)
-                if (entity.filePath != null) put("file_path", entity.filePath)
-                put("display_name", entity.displayName)
-                put("mode", entity.mode.wireValue)
-                put("audio_source", finalAudioSource)
-                put("mime_type", entity.mimeType)
-                put("duration_ms", entity.durationMs)
-                put("size_bytes", entity.sizeBytes)
-                put("created_at", entity.createdAtMs)
-                put("is_partial", finalIsPartial)
-                put("backup_synced", finalBackupSynced)
-                if (finalNote != null) put("note", finalNote)
-                put("is_trashed", finalIsTrashed)
-                if (finalTrashedAt != null) put("trashed_at", finalTrashedAt)
-            }
-
-            val finalId = if (existingId != null) {
-                database.update(
-                    "call_recordings",
-                    values,
-                    "id = ?",
-                    arrayOf(existingId.toString())
-                )
-                existingId!!
-            } else {
-                database.insertWithOnConflict(
-                    "call_recordings",
-                    null,
-                    values,
-                    SQLiteDatabase.CONFLICT_REPLACE
-                )
-            }
-
-            entity.copy(
-                id = if (finalId > 0) finalId else entity.id,
-                audioSource = com.silentsave.silentsave.callrecorder.AudioSourceOption.fromWire(finalAudioSource),
-                isPartial = finalIsPartial == 1,
-                backupSynced = finalBackupSynced == 1,
-                note = finalNote,
-                isTrashed = finalIsTrashed == 1,
-                trashedAtMs = finalTrashedAt
-            )
         } catch (e: Exception) {
-            Log.e(TAG, "upsertCallRecording error: ${e.message}")
-            entity
+            Log.e(TAG, "getExpiredTrashedCallRecordings error: ${e.message}")
         }
+        return result
     }
 
     /**
@@ -1769,32 +1921,34 @@ class NativeDatabaseHelper private constructor(context: Context) {
     /**
      * Update display_name (and optional resolved file_path) after renaming in MediaStore.
      */
-    @Synchronized
     fun updateCallRecordingRename(id: Long, newDisplayName: String, newFilePath: String?): Boolean {
-        return try {
-            val database = safeDb()
-            val values = ContentValues().apply {
-                put("display_name", newDisplayName)
-                if (newFilePath != null) put("file_path", newFilePath)
+        return synchronized(callRecordingLock) {
+            try {
+                val database = safeDb()
+                val values = ContentValues().apply {
+                    put("display_name", newDisplayName)
+                    if (newFilePath != null) put("file_path", newFilePath)
+                }
+                database.update("call_recordings", values, "id = ?", arrayOf(id.toString())) > 0
+            } catch (e: Exception) {
+                Log.e(TAG, "updateCallRecordingRename error: ${e.message}")
+                false
             }
-            database.update("call_recordings", values, "id = ?", arrayOf(id.toString())) > 0
-        } catch (e: Exception) {
-            Log.e(TAG, "updateCallRecordingRename error: ${e.message}")
-            false
         }
     }
 
     /**
      * Delete a single call recording row by SQLite [id].
      */
-    @Synchronized
     fun deleteCallRecordingById(id: Long): Boolean {
-        return try {
-            val database = safeDb()
-            database.delete("call_recordings", "id = ?", arrayOf(id.toString())) > 0
-        } catch (e: Exception) {
-            Log.e(TAG, "deleteCallRecordingById error: ${e.message}")
-            false
+        return synchronized(callRecordingLock) {
+            try {
+                val database = safeDb()
+                database.delete("call_recordings", "id = ?", arrayOf(id.toString())) > 0
+            } catch (e: Exception) {
+                Log.e(TAG, "deleteCallRecordingById error: ${e.message}")
+                false
+            }
         }
     }
 
@@ -1802,31 +1956,32 @@ class NativeDatabaseHelper private constructor(context: Context) {
      * Remove SQLite rows whose MediaStore URI no longer exists in MediaStore
      * (e.g. deleted externally by the user in a file manager or gallery app).
      */
-    @Synchronized
     fun pruneMissingCallRecordings(validMediaUris: Set<String>): Int {
-        var removed = 0
-        try {
-            val database = safeDb()
-            val existingRows = mutableListOf<Pair<Long, String>>()
-            database.query(
-                "call_recordings",
-                arrayOf("id", "media_uri"),
-                null, null, null, null, null
-            ).use { cur ->
-                while (cur.moveToNext()) {
-                    existingRows.add(Pair(cur.getLong(0), cur.getString(1) ?: ""))
+        return synchronized(callRecordingLock) {
+            var removed = 0
+            try {
+                val database = safeDb()
+                val existingRows = mutableListOf<Pair<Long, String>>()
+                database.query(
+                    "call_recordings",
+                    arrayOf("id", "media_uri"),
+                    null, null, null, null, null
+                ).use { cur ->
+                    while (cur.moveToNext()) {
+                        existingRows.add(Pair(cur.getLong(0), cur.getString(1) ?: ""))
+                    }
                 }
-            }
-            for ((rowId, uri) in existingRows) {
-                if (uri !in validMediaUris) {
-                    database.delete("call_recordings", "id = ?", arrayOf(rowId.toString()))
-                    removed++
+                for ((rowId, uri) in existingRows) {
+                    if (uri !in validMediaUris) {
+                        database.delete("call_recordings", "id = ?", arrayOf(rowId.toString()))
+                        removed++
+                    }
                 }
+            } catch (e: Exception) {
+                Log.e(TAG, "pruneMissingCallRecordings error: ${e.message}")
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "pruneMissingCallRecordings error: ${e.message}")
+            removed
         }
-        return removed
     }
 
     private fun readCallRecordingRow(

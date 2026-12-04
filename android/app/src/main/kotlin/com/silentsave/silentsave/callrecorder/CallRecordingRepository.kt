@@ -525,6 +525,30 @@ class CallRecordingRepository(context: Context) {
     }
 
     /**
+     * Permanently deletes trashed call recordings once [maxAgeMs] (default 24 hours)
+     * has elapsed since `trashed_at`.
+     */
+    fun purgeExpiredTrash(maxAgeMs: Long = 24L * 60 * 60 * 1000L): Int {
+        val expired = dbHelper.getExpiredTrashedCallRecordings(maxAgeMs)
+        if (expired.isEmpty()) return 0
+
+        var removed = 0
+        for (rec in expired) {
+            try {
+                if (deleteRecording(rec.id)) {
+                    removed++
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to auto-purge trashed recording #${rec.id}: ${e.message}")
+            }
+        }
+        if (removed > 0) {
+            Log.i(TAG, "Purged $removed expired trashed call recording(s) (>24h)")
+        }
+        return removed
+    }
+
+    /**
      * Resolves a guaranteed-readable local filesystem path for Flutter playback & sharing.
      * On Android 11+ (API 30+), app-owned MediaStore `DATA` paths are directly readable via FUSE.
      * On Android 10 (API 29), Scoped Storage blocks raw `File` reads on shared directories,

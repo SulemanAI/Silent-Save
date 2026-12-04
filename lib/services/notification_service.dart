@@ -665,6 +665,23 @@ class NotificationService with WidgetsBindingObserver {
       final mediaPath = data['mediaPath']?.toString();
       final validMediaPath = (mediaPath != null && mediaPath.isNotEmpty) ? mediaPath : null;
 
+      final rawMsgId = data['messageId'];
+      final int? nativeMsgId = rawMsgId is int
+          ? rawMsgId
+          : (rawMsgId is num ? rawMsgId.toInt() : null);
+      if (nativeMsgId != null && nativeMsgId > 0) {
+        if (await EncryptionService.instance.isEncryptionEnabled()) {
+          await DatabaseHelper.instance.encryptNativeMessageInPlace(
+            nativeMsgId,
+            messageText,
+            mediaPath: validMediaPath,
+            avatarPath: validAvatarPath,
+          );
+        }
+        _scheduleNotify();
+        return;
+      }
+
       DateTime timestamp;
       if (timestampValue is int) {
         timestamp = DateTime.fromMillisecondsSinceEpoch(timestampValue);

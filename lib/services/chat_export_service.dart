@@ -161,13 +161,13 @@ class ChatExportService {
     buf.writeln('Chat: ${sanitizeText(sender)}');
     buf.writeln('App: ${_friendlyAppName(app)}');
     buf.writeln(
-      'Exported: ${DateFormat('yyyy-MM-dd HH:mm:ss').format(DateTime.now())}',
+      'Exported: ${DateFormat('dd/MMM/yy HH:mm:ss').format(DateTime.now())}',
     );
     buf.writeln('Messages: ${sorted.length} | Media items: $mediaFilesCount');
     buf.writeln('=' * 56);
     buf.writeln();
 
-    final dtFormat = DateFormat('yyyy-MM-dd HH:mm:ss');
+    final dtFormat = DateFormat('dd/MMM/yy HH:mm:ss');
     for (final msg in sorted) {
       final tsStr = dtFormat.format(msg.timestamp);
       final who = sanitizeText(
@@ -215,10 +215,10 @@ class ChatExportService {
       subtitle:
           'Chat: ${_toPdfAscii(sanitizeText(sender))} | ${_friendlyAppName(app)}',
       meta:
-          'Exported ${DateFormat('yyyy-MM-dd HH:mm').format(DateTime.now())} - ${sorted.length} messages',
+          'Exported ${DateFormat('dd/MMM/yy HH:mm').format(DateTime.now())} - ${sorted.length} messages',
     );
 
-    final dtFormat = DateFormat('yyyy-MM-dd HH:mm');
+    final dtFormat = DateFormat('dd/MMM/yy HH:mm');
     for (final msg in sorted) {
       final tsStr = dtFormat.format(msg.timestamp);
       final who = sanitizeText(

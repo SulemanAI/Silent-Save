@@ -209,7 +209,6 @@ class _CallRecordingsListScreenState extends State<CallRecordingsListScreen> {
       SnackBar(
         duration: const Duration(seconds: 2),
         content: Text(msg),
-        backgroundColor: isError ? Colors.red.shade800 : null,
       ),
       duration: const Duration(seconds: 2),
     );
@@ -898,7 +897,7 @@ String formatRecordingDate(DateTime dt) {
   } else if (diffDays == 1) {
     return 'Yesterday ${DateFormat('HH:mm').format(dt)}';
   }
-  return DateFormat('yyyy-MM-dd HH:mm').format(dt);
+  return DateFormat('dd/MMM/yy HH:mm').format(dt);
 }
 
 /// Shared Storage Usage Meter card showing Voice vs. Video call recording
@@ -1166,7 +1165,6 @@ Future<CallRecording?> showRenameCallRecordingDialog(
         SnackBar(
           duration: const Duration(seconds: 3),
           content: Text('Rename failed: $e'),
-          backgroundColor: Colors.red.shade800,
         ),
       );
     }
@@ -1207,7 +1205,6 @@ Future<CallRecording?> showEditCallNoteDialog(
         SnackBar(
           duration: const Duration(seconds: 3),
           content: Text('Failed to save note: $e'),
-          backgroundColor: Colors.red.shade800,
         ),
       );
     }

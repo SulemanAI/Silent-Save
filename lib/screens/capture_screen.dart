@@ -6,6 +6,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
 import 'package:audioplayers/audioplayers.dart';
 import '../services/notification_service.dart';
+import '../widgets/zoomable_image.dart';
 import 'trash_screen.dart';
 
 /// Screen that displays all silently captured photos, videos, and audio recordings.
@@ -797,6 +798,7 @@ class _FullScreenPhotoViewer extends StatelessWidget {
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.black,
+      extendBodyBehindAppBar: true,
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         elevation: 0,
@@ -813,13 +815,15 @@ class _FullScreenPhotoViewer extends StatelessWidget {
           ),
         ],
       ),
-      body: Center(
-        child: InteractiveViewer(
-          child: Image.file(
-            File(imagePath),
-            fit: BoxFit.contain,
-            errorBuilder: (_, __, ___) => const Icon(Icons.broken_image, color: Colors.grey, size: 64),
-          ),
+      body: ZoomableImage(
+        minScale: 1.0,
+        maxScale: 5.0,
+        doubleTapScale: 2.5,
+        child: Image.file(
+          File(imagePath),
+          fit: BoxFit.contain,
+          errorBuilder: (_, __, ___) =>
+              const Icon(Icons.broken_image, color: Colors.grey, size: 64),
         ),
       ),
     );
