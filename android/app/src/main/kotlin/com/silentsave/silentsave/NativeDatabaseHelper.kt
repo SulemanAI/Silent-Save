@@ -174,6 +174,10 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 CREATE INDEX IF NOT EXISTS idx_conversations_unread
                 ON messages(sender, app, isDeleted, isRead)
             """.trimIndent())
+            db.execSQL("""
+                CREATE INDEX IF NOT EXISTS idx_saved_messages
+                ON messages(isSaved, timestamp)
+            """.trimIndent())
 
             // media_attachments table (v7)
             db.execSQL("""

@@ -2021,7 +2021,7 @@ class NotificationListener : NotificationListenerService() {
     
     private fun isSummaryMessage(text: String): Boolean {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() || trimmed.length < 2) return true
+        if (trimmed.isEmpty()) return true
         if (isCountSummaryMessage(trimmed)) return true
         // Only match EXACT system patterns — if the message is longer than 60 chars
         // it's almost certainly actual content, not a system summary

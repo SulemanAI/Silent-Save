@@ -451,16 +451,22 @@ class DatabaseHelper {
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
     if (oldVersion < 2) {
       // Add isRead column for version 2
-      await db.execute(
-        'ALTER TABLE messages ADD COLUMN isRead INTEGER DEFAULT 0',
-      );
+      try {
+        await db.execute(
+          'ALTER TABLE messages ADD COLUMN isRead INTEGER DEFAULT 0',
+        );
+      } catch (_) {}
     }
     if (oldVersion < 3) {
       // Add senderName and isGroupChat columns for version 3
-      await db.execute('ALTER TABLE messages ADD COLUMN senderName TEXT');
-      await db.execute(
-        'ALTER TABLE messages ADD COLUMN isGroupChat INTEGER DEFAULT 0',
-      );
+      try {
+        await db.execute('ALTER TABLE messages ADD COLUMN senderName TEXT');
+      } catch (_) {}
+      try {
+        await db.execute(
+          'ALTER TABLE messages ADD COLUMN isGroupChat INTEGER DEFAULT 0',
+        );
+      } catch (_) {}
     }
     if (oldVersion < 4) {
       // Add composite index for fast dedup lookups
@@ -520,7 +526,7 @@ class DatabaseHelper {
 
   Future<void> _createDB(Database db, int version) async {
     await db.execute('''
-      CREATE TABLE messages (
+      CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         sender TEXT NOT NULL,
         message TEXT NOT NULL,

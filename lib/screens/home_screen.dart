@@ -747,53 +747,9 @@ class _HomeScreenState extends State<HomeScreen>
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'SilentSave',
-              style: TextStyle(fontWeight: FontWeight.bold),
-            ),
-            const SizedBox(width: 8),
-            GestureDetector(
-              onTap: () {
-                _handleNlsStatusTap();
-              },
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: _isNlsConnected ? Colors.green.withOpacity(0.15) : Colors.red.withOpacity(0.15),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: _isNlsConnected ? Colors.green.withOpacity(0.6) : Colors.red.withOpacity(0.6),
-                    width: 1,
-                  ),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 7,
-                      height: 7,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: _isNlsConnected ? Colors.green : Colors.red,
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      _isNlsConnected ? '(C)' : '(K)',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.bold,
-                        color: _isNlsConnected ? Colors.green : Colors.red,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
+        title: HomeAppBarTitle(
+          isConnected: _isNlsConnected,
+          onStatusTap: _handleNlsStatusTap,
         ),
         actions: [
           IconButton(
@@ -841,12 +797,9 @@ class _HomeScreenState extends State<HomeScreen>
           GestureDetector(
             onTap: _loadConversations,
             onLongPress: _showEncryptionOptions,
-            child: Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: IconButton(
-                icon: const Icon(Icons.refresh),
-                onPressed: null, // Handled by GestureDetector
-              ),
+            child: const IconButton(
+              icon: Icon(Icons.refresh),
+              onPressed: null, // Handled by GestureDetector
             ),
           ),
         ],
@@ -2090,6 +2043,76 @@ class _HomeScreenState extends State<HomeScreen>
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// AppBar title showing the SilentSave wordmark and `(C)` / `(K)` listener badge,
+/// scaled down cleanly on narrow viewports or large system font scales.
+class HomeAppBarTitle extends StatelessWidget {
+  final bool isConnected;
+  final VoidCallback onStatusTap;
+
+  const HomeAppBarTitle({
+    super.key,
+    required this.isConnected,
+    required this.onStatusTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final badgeColor = isConnected ? Colors.green : Colors.red;
+    return FittedBox(
+      fit: BoxFit.scaleDown,
+      alignment: Alignment.centerLeft,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Text(
+            'SilentSave',
+            maxLines: 1,
+            softWrap: false,
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(width: 8),
+          GestureDetector(
+            onTap: onStatusTap,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: badgeColor.withValues(alpha: 0.15),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: badgeColor.withValues(alpha: 0.6),
+                  width: 1,
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: badgeColor,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    isConnected ? '(C)' : '(K)',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: badgeColor,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
