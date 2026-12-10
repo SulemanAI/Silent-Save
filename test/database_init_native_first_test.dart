@@ -155,7 +155,20 @@ void main() {
       expect(flutterDb.isOpen, isTrue);
 
       final postVersion = await flutterDb.rawQuery('PRAGMA user_version');
-      expect(postVersion.first.values.first, 10);
+      expect(postVersion.first.values.first, 12);
+
+      final notifHistoryTable = await flutterDb.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name='notification_history'",
+      );
+      expect(notifHistoryTable.length, 1);
+
+      final colsInfo =
+          await flutterDb.rawQuery('PRAGMA table_info(notification_history)');
+      final colNames = colsInfo.map((r) => r['name']).toSet();
+      expect(
+        colNames,
+        containsAll(<String>['app_icon_path', 'avatar_path', 'picture_path']),
+      );
 
       final conversations = await DatabaseHelper.instance.getConversations();
       expect(conversations.any((c) => c['sender'] == 'Sunny'), isTrue);

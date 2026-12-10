@@ -23,6 +23,9 @@
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- Biometric auth for captures tab -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- Resolve human-readable app names for 24-hour all-notifications history (personal sideloaded build) -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+        tools:ignore="QueryAllPackagesPermission" />
     <!-- Fallback for Android < 13 -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />

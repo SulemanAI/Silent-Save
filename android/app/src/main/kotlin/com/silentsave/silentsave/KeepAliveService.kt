@@ -112,7 +112,9 @@ class KeepAliveService : Service() {
             prefs.edit().putLong("last_media_prune", now).apply()
             Thread {
                 try {
-                    NativeDatabaseHelper.getInstance(applicationContext).pruneExpiredMedia()
+                    val db = NativeDatabaseHelper.getInstance(applicationContext)
+                    db.pruneExpiredMedia()
+                    db.pruneExpiredNotificationHistory()
                 } catch (e: Exception) {
                     Log.w(TAG, "Retention sweep failed: ${e.message}")
                 }

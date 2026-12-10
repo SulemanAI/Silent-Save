@@ -3,6 +3,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart';
 import 'package:flutter/foundation.dart';
 import '../models/message_model.dart';
+import '../models/notification_history_item.dart';
 import '../utils/text_sanitizer.dart';
 import 'encryption_service.dart';
 
@@ -41,7 +42,7 @@ class DatabaseHelper {
 
     final db = await openDatabase(
       path,
-      version: 10, // v10: added call_recordings table for Call Recorder module
+      version: 12, // v12: added app_icon_path, avatar_path, picture_path to notification_history
       onConfigure: (db) async {
         // Set busy_timeout FIRST so that any concurrent native writes wait up to 15s instead of aborting
         await db.rawQuery('PRAGMA busy_timeout = 15000;');
@@ -61,6 +62,9 @@ class DatabaseHelper {
     await _ensureColumns(db);
     // Safety net: ensure call_recordings table exists even if NativeDatabaseHelper opened DB first at v9
     await _createCallRecordingsTable(db);
+    // Safety net: ensure notification_history table and v12 columns exist
+    await _createNotificationHistoryTable(db);
+    await _ensureNotificationHistoryColumns(db);
     try {
       await _removeDuplicateMessages(db);
     } catch (e) {
@@ -509,6 +513,12 @@ class DatabaseHelper {
     if (oldVersion < 10) {
       await _createCallRecordingsTable(db);
     }
+    if (oldVersion < 11) {
+      await _createNotificationHistoryTable(db);
+    }
+    if (oldVersion < 12) {
+      await _ensureNotificationHistoryColumns(db);
+    }
     if (oldVersion < 9) {
       try {
         await db.execute(
@@ -569,6 +579,9 @@ class DatabaseHelper {
 
     // call_recordings table (v10)
     await _createCallRecordingsTable(db);
+
+    // notification_history table (v11)
+    await _createNotificationHistoryTable(db);
   }
 
   /// Creates the media_attachments table.
@@ -2736,6 +2749,275 @@ class DatabaseHelper {
       'topContacts': topContacts,
       'hourlyDistribution': hourlyDistribution,
     };
+  }
+
+  // ══════════════════════════════════════════════════════════════════════
+  // ALL-NOTIFICATIONS 24-HOUR HISTORY (v11 / v12)
+  // ══════════════════════════════════════════════════════════════════════
+
+  /// Retention window for the all-notifications history archive (24 hours).
+  static const int notificationHistoryRetentionMs = 24 * 60 * 60 * 1000;
+
+  Future<void> _createNotificationHistoryTable(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS notification_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        package_name TEXT NOT NULL,
+        app_name TEXT NOT NULL,
+        title TEXT NOT NULL,
+        text TEXT NOT NULL,
+        timestamp INTEGER NOT NULL,
+        notification_key TEXT,
+        app_icon_path TEXT,
+        avatar_path TEXT,
+        picture_path TEXT
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_notif_history_ts
+      ON notification_history(timestamp DESC)
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_notif_history_pkg_ts
+      ON notification_history(package_name, timestamp DESC)
+    ''');
+  }
+
+  Future<void> _ensureNotificationHistoryColumns(Database db) async {
+    try {
+      final info = await db.rawQuery('PRAGMA table_info(notification_history)');
+      final existing = info
+          .map((row) => row['name'] as String?)
+          .whereType<String>()
+          .toSet();
+      for (final col in const ['app_icon_path', 'avatar_path', 'picture_path']) {
+        if (!existing.contains(col)) {
+          await db.execute(
+            'ALTER TABLE notification_history ADD COLUMN $col TEXT',
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint('[DatabaseHelper] _ensureNotificationHistoryColumns error: $e');
+    }
+  }
+
+  void _deleteHistoryMediaFiles(Iterable<Map<String, Object?>> rows) {
+    for (final row in rows) {
+      for (final key in const ['avatar_path', 'picture_path']) {
+        final path = row[key] as String?;
+        if (path != null && path.isNotEmpty) {
+          try {
+            final file = File(path);
+            if (file.existsSync()) {
+              file.deleteSync();
+            }
+          } catch (_) {}
+        }
+      }
+    }
+  }
+
+  /// Removes notification history entries and their per-notification media files
+  /// older than 24 hours from [now] (preserving shared app icons).
+  Future<int> pruneExpiredNotificationHistory({DateTime? now}) async {
+    final db = await database;
+    final cutoffMs =
+        (now ?? DateTime.now()).millisecondsSinceEpoch -
+        notificationHistoryRetentionMs;
+    final expiredRows = await db.query(
+      'notification_history',
+      columns: ['avatar_path', 'picture_path'],
+      where: 'timestamp < ?',
+      whereArgs: [cutoffMs],
+    );
+    _deleteHistoryMediaFiles(expiredRows);
+    return db.delete(
+      'notification_history',
+      where: 'timestamp < ?',
+      whereArgs: [cutoffMs],
+    );
+  }
+
+  /// Inserts a notification history row (with ±5s dedup on package/title/text,
+  /// updating missing media paths on follow-up updates).
+  Future<int> insertNotificationHistory(NotificationHistoryItem item) async {
+    final db = await database;
+    final tsMs = item.timestamp.millisecondsSinceEpoch;
+    final existing = await db.query(
+      'notification_history',
+      columns: ['id', 'app_icon_path', 'avatar_path', 'picture_path'],
+      where:
+          'package_name = ? AND title = ? AND text = ? AND timestamp BETWEEN ? AND ?',
+      whereArgs: [
+        item.packageName,
+        item.title,
+        item.text,
+        tsMs - 5000,
+        tsMs + 5000,
+      ],
+      limit: 1,
+    );
+    if (existing.isNotEmpty) {
+      final row = existing.first;
+      final existingId = (row['id'] as num).toInt();
+      final updates = <String, Object?>{};
+      final existingAppIcon = row['app_icon_path'] as String?;
+      final existingAvatar = row['avatar_path'] as String?;
+      final existingPicture = row['picture_path'] as String?;
+
+      if ((existingAppIcon == null || existingAppIcon.isEmpty) &&
+          item.appIconPath != null &&
+          item.appIconPath!.isNotEmpty) {
+        updates['app_icon_path'] = item.appIconPath;
+      }
+      if ((existingAvatar == null || existingAvatar.isEmpty) &&
+          item.avatarPath != null &&
+          item.avatarPath!.isNotEmpty) {
+        updates['avatar_path'] = item.avatarPath;
+      }
+      if ((existingPicture == null || existingPicture.isEmpty) &&
+          item.picturePath != null &&
+          item.picturePath!.isNotEmpty) {
+        updates['picture_path'] = item.picturePath;
+      }
+      if (updates.isNotEmpty) {
+        await db.update(
+          'notification_history',
+          updates,
+          where: 'id = ?',
+          whereArgs: [existingId],
+        );
+      }
+      return existingId;
+    }
+    return db.insert('notification_history', item.toMap());
+  }
+
+  /// Returns notifications from the last 24 hours (pruning older rows and their
+  /// media files first), optionally filtered by [packageName] and/or [searchQuery].
+  Future<List<NotificationHistoryItem>> getNotificationHistory24h({
+    String? packageName,
+    String? searchQuery,
+    int limit = 500,
+    DateTime? now,
+  }) async {
+    final db = await database;
+    final referenceNow = now ?? DateTime.now();
+    final cutoffMs =
+        referenceNow.millisecondsSinceEpoch - notificationHistoryRetentionMs;
+
+    final expiredRows = await db.query(
+      'notification_history',
+      columns: ['avatar_path', 'picture_path'],
+      where: 'timestamp < ?',
+      whereArgs: [cutoffMs],
+    );
+    _deleteHistoryMediaFiles(expiredRows);
+    await db.delete(
+      'notification_history',
+      where: 'timestamp < ?',
+      whereArgs: [cutoffMs],
+    );
+
+    final whereParts = <String>['timestamp >= ?'];
+    final whereArgs = <Object?>[cutoffMs];
+
+    if (packageName != null && packageName.isNotEmpty) {
+      whereParts.add('package_name = ?');
+      whereArgs.add(packageName);
+    }
+
+    final cleanQuery = searchQuery?.trim() ?? '';
+    if (cleanQuery.isNotEmpty) {
+      final likePattern = '%$cleanQuery%';
+      whereParts.add(
+        '(app_name LIKE ? OR title LIKE ? OR text LIKE ?)',
+      );
+      whereArgs.addAll([likePattern, likePattern, likePattern]);
+    }
+
+    final rows = await db.query(
+      'notification_history',
+      where: whereParts.join(' AND '),
+      whereArgs: whereArgs,
+      orderBy: 'timestamp DESC, id DESC',
+      limit: limit,
+    );
+
+    return rows.map(NotificationHistoryItem.fromMap).toList();
+  }
+
+  /// Returns per-app notification counts for the last 24 hours.
+  Future<List<Map<String, dynamic>>> getNotificationHistoryApps24h({
+    DateTime? now,
+  }) async {
+    final db = await database;
+    final cutoffMs =
+        (now ?? DateTime.now()).millisecondsSinceEpoch -
+        notificationHistoryRetentionMs;
+
+    final rows = await db.rawQuery(
+      '''
+      SELECT package_name, MAX(app_name) AS app_name, MAX(app_icon_path) AS app_icon_path, COUNT(*) AS cnt
+      FROM notification_history
+      WHERE timestamp >= ?
+      GROUP BY package_name
+      ORDER BY cnt DESC, app_name ASC
+      ''',
+      [cutoffMs],
+    );
+
+    return rows
+        .map(
+          (row) => <String, dynamic>{
+            'packageName': row['package_name'] as String? ?? '',
+            'appName': row['app_name'] as String? ?? '',
+            'appIconPath': row['app_icon_path'] as String?,
+            'count': (row['cnt'] as num? ?? 0).toInt(),
+          },
+        )
+        .toList();
+  }
+
+  /// Returns total notification count in the last 24 hours.
+  Future<int> getNotificationHistoryCount24h({DateTime? now}) async {
+    final db = await database;
+    final cutoffMs =
+        (now ?? DateTime.now()).millisecondsSinceEpoch -
+        notificationHistoryRetentionMs;
+    final rows = await db.rawQuery(
+      'SELECT COUNT(*) AS cnt FROM notification_history WHERE timestamp >= ?',
+      [cutoffMs],
+    );
+    if (rows.isEmpty) return 0;
+    return (rows.first['cnt'] as num? ?? 0).toInt();
+  }
+
+  Future<int> deleteNotificationHistoryItem(int id) async {
+    final db = await database;
+    final rows = await db.query(
+      'notification_history',
+      columns: ['avatar_path', 'picture_path'],
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+    _deleteHistoryMediaFiles(rows);
+    return db.delete(
+      'notification_history',
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<int> clearNotificationHistory() async {
+    final db = await database;
+    final rows = await db.query(
+      'notification_history',
+      columns: ['avatar_path', 'picture_path'],
+    );
+    _deleteHistoryMediaFiles(rows);
+    return db.delete('notification_history');
   }
 }
 

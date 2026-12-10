@@ -31,7 +31,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
     companion object {
         private const val TAG = "NativeDB"
         private const val DB_NAME = "silentsave.db"
-        private const val DB_VERSION = 10 // v10: call_recordings table added
+        private const val DB_VERSION = 12 // v12: notification_history app_icon_path, avatar_path, picture_path
 
         @Volatile
         private var INSTANCE: NativeDatabaseHelper? = null
@@ -54,6 +54,9 @@ class NativeDatabaseHelper private constructor(context: Context) {
     private val dbOpenLock = Any()
     private val mediaMatchLock = Any()
     private val callRecordingLock = Any()
+    private val notificationHistoryLock = Any()
+    @Volatile
+    private var lastHistoryPruneMs: Long = 0L
 
     init {
         // Ensure the databases directory exists (handles first-run-before-Flutter scenario)
@@ -231,6 +234,31 @@ class NativeDatabaseHelper private constructor(context: Context) {
             db.execSQL("""
                 CREATE INDEX IF NOT EXISTS idx_call_recordings_created
                 ON call_recordings(created_at DESC)
+            """.trimIndent())
+
+            // notification_history table (v11/v12): lightweight rolling 24h archive of all non-ongoing notifications
+            db.execSQL("""
+                CREATE TABLE IF NOT EXISTS notification_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    package_name TEXT NOT NULL,
+                    app_name TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    timestamp INTEGER NOT NULL,
+                    notification_key TEXT,
+                    app_icon_path TEXT,
+                    avatar_path TEXT,
+                    picture_path TEXT
+                )
+            """.trimIndent())
+            ensureNotificationHistoryColumns(db)
+            db.execSQL("""
+                CREATE INDEX IF NOT EXISTS idx_notif_history_ts
+                ON notification_history(timestamp DESC)
+            """.trimIndent())
+            db.execSQL("""
+                CREATE INDEX IF NOT EXISTS idx_notif_history_pkg_ts
+                ON notification_history(package_name, timestamp DESC)
             """.trimIndent())
 
             // Ensure all columns exist (handles upgrades from older versions)
@@ -2018,5 +2046,202 @@ class NativeDatabaseHelper private constructor(context: Context) {
             isTrashed = trashedIdx >= 0 && !cur.isNull(trashedIdx) && cur.getInt(trashedIdx) == 1,
             trashedAtMs = if (trashedAtIdx < 0 || cur.isNull(trashedAtIdx)) null else cur.getLong(trashedAtIdx)
         )
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    // ALL-NOTIFICATIONS 24-HOUR HISTORY (v11 / v12)
+    // ══════════════════════════════════════════════════════════════════════
+
+    private fun ensureNotificationHistoryColumns(database: SQLiteDatabase) {
+        try {
+            val existing = HashSet<String>()
+            database.rawQuery("PRAGMA table_info(notification_history)", null).use { cursor ->
+                val nameIdx = cursor.getColumnIndex("name")
+                while (cursor.moveToNext()) {
+                    if (nameIdx >= 0) {
+                        existing.add(cursor.getString(nameIdx))
+                    }
+                }
+            }
+            for (col in listOf("app_icon_path", "avatar_path", "picture_path")) {
+                if (!existing.contains(col)) {
+                    database.execSQL("ALTER TABLE notification_history ADD COLUMN $col TEXT")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "ensureNotificationHistoryColumns error: ${e.message}")
+        }
+    }
+
+    /**
+     * Insert a lightweight notification history entry into `notification_history`
+     * with ±5s dedup on `(package_name, title, text)` (updating missing media paths
+     * when a follow-up update arrives) and throttled 24h pruning.
+     */
+    fun insertNotificationHistory(
+        packageName: String,
+        appName: String,
+        title: String,
+        text: String,
+        timestampMs: Long,
+        notificationKey: String? = null,
+        appIconPath: String? = null,
+        avatarPath: String? = null,
+        picturePath: String? = null
+    ): Long {
+        return synchronized(notificationHistoryLock) {
+            try {
+                val database = safeDb()
+                val windowStart = timestampMs - 5000L
+                val windowEnd = timestampMs + 5000L
+                var existingId: Long? = null
+                var existingAppIcon: String? = null
+                var existingAvatar: String? = null
+                var existingPicture: String? = null
+
+                database.query(
+                    "notification_history",
+                    arrayOf("id", "app_icon_path", "avatar_path", "picture_path"),
+                    "package_name = ? AND title = ? AND text = ? AND timestamp BETWEEN ? AND ?",
+                    arrayOf(packageName, title, text, windowStart.toString(), windowEnd.toString()),
+                    null, null, null, "1"
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        existingId = cursor.getLong(0)
+                        existingAppIcon = if (cursor.isNull(1)) null else cursor.getString(1)
+                        existingAvatar = if (cursor.isNull(2)) null else cursor.getString(2)
+                        existingPicture = if (cursor.isNull(3)) null else cursor.getString(3)
+                    }
+                }
+
+                if (existingId != null) {
+                    val updateValues = ContentValues()
+                    if (existingAppIcon.isNullOrBlank() && !appIconPath.isNullOrBlank()) {
+                        updateValues.put("app_icon_path", appIconPath)
+                    }
+                    if (existingAvatar.isNullOrBlank() && !avatarPath.isNullOrBlank()) {
+                        updateValues.put("avatar_path", avatarPath)
+                    } else if (!avatarPath.isNullOrBlank() && avatarPath != existingAvatar) {
+                        try { File(avatarPath).delete() } catch (_: Exception) {}
+                    }
+                    if (existingPicture.isNullOrBlank() && !picturePath.isNullOrBlank()) {
+                        updateValues.put("picture_path", picturePath)
+                    } else if (!picturePath.isNullOrBlank() && picturePath != existingPicture) {
+                        try { File(picturePath).delete() } catch (_: Exception) {}
+                    }
+                    if (updateValues.size() > 0) {
+                        database.update(
+                            "notification_history",
+                            updateValues,
+                            "id = ?",
+                            arrayOf(existingId.toString())
+                        )
+                    }
+                    return@synchronized -1L
+                }
+
+                val values = ContentValues().apply {
+                    put("package_name", packageName)
+                    put("app_name", appName)
+                    put("title", title)
+                    put("text", text)
+                    put("timestamp", timestampMs)
+                    if (notificationKey != null) {
+                        put("notification_key", notificationKey)
+                    } else {
+                        putNull("notification_key")
+                    }
+                    if (!appIconPath.isNullOrBlank()) {
+                        put("app_icon_path", appIconPath)
+                    } else {
+                        putNull("app_icon_path")
+                    }
+                    if (!avatarPath.isNullOrBlank()) {
+                        put("avatar_path", avatarPath)
+                    } else {
+                        putNull("avatar_path")
+                    }
+                    if (!picturePath.isNullOrBlank()) {
+                        put("picture_path", picturePath)
+                    } else {
+                        putNull("picture_path")
+                    }
+                }
+                val rowId = database.insert("notification_history", null, values)
+
+                val now = System.currentTimeMillis()
+                if (now - lastHistoryPruneMs > 30L * 60 * 1000) {
+                    lastHistoryPruneMs = now
+                    pruneExpiredNotificationHistoryLocked(database, 24L * 60 * 60 * 1000L)
+                }
+                rowId
+            } catch (e: Exception) {
+                Log.w(TAG, "insertNotificationHistory error: ${e.message}")
+                -1L
+            }
+        }
+    }
+
+    /**
+     * Delete notification history rows and their per-notification media files
+     * (avatar_path, picture_path) older than [maxAgeMs] (default 24 hours).
+     * Never deletes shared `app_icon_path`.
+     */
+    fun pruneExpiredNotificationHistory(maxAgeMs: Long = 24L * 60 * 60 * 1000L): Int {
+        return synchronized(notificationHistoryLock) {
+            try {
+                pruneExpiredNotificationHistoryLocked(safeDb(), maxAgeMs)
+            } catch (e: Exception) {
+                Log.w(TAG, "pruneExpiredNotificationHistory error: ${e.message}")
+                0
+            }
+        }
+    }
+
+    private fun pruneExpiredNotificationHistoryLocked(
+        database: SQLiteDatabase,
+        maxAgeMs: Long
+    ): Int {
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        database.query(
+            "notification_history",
+            arrayOf("avatar_path", "picture_path"),
+            "timestamp < ?",
+            arrayOf(cutoff.toString()),
+            null, null, null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val avatarPath = if (cursor.isNull(0)) null else cursor.getString(0)
+                val picturePath = if (cursor.isNull(1)) null else cursor.getString(1)
+                if (!avatarPath.isNullOrBlank()) {
+                    try { File(avatarPath).delete() } catch (_: Exception) {}
+                }
+                if (!picturePath.isNullOrBlank()) {
+                    try { File(picturePath).delete() } catch (_: Exception) {}
+                }
+            }
+        }
+
+        val deleted = database.delete(
+            "notification_history",
+            "timestamp < ?",
+            arrayOf(cutoff.toString())
+        )
+
+        try {
+            val mediaDir = File(appContext.filesDir, "notif_history_media")
+            if (mediaDir.exists() && mediaDir.isDirectory) {
+                mediaDir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.lastModified() < cutoff) {
+                        try { file.delete() } catch (_: Exception) {}
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+
+        if (deleted > 0) {
+            Log.i(TAG, "pruneExpiredNotificationHistory: removed $deleted row(s)")
+        }
+        return deleted
     }
 }

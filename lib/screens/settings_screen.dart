@@ -4,10 +4,12 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:local_auth/local_auth.dart';
 import '../call_recorder/models/call_recording.dart';
 import '../call_recorder/repositories/call_recording_repository.dart';
 import '../services/database_helper.dart';
 import 'keyword_alerts_screen.dart';
+import 'notification_history_screen.dart';
 import 'stats_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -37,6 +39,11 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
   bool _callAutoDelete15Days = true;
   bool _callA11yEnabled = false;
 
+  // All-notifications 24h history settings
+  final LocalAuthentication _localAuth = LocalAuthentication();
+  bool _allNotifHistoryEnabled = true;
+  int _notifHistory24hCount = 0;
+
   @override
   void initState() {
     super.initState();
@@ -62,6 +69,12 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
     final prefs = await SharedPreferences.getInstance();
     final a11y = await CallRecordingRepository.instance.isAccessibilityServiceEnabled();
     final autoDelete15 = await CallRecordingRepository.instance.getAutoDeleteEnabled();
+    int historyCount = 0;
+    try {
+      historyCount = await DatabaseHelper.instance.getNotificationHistoryCount24h();
+    } catch (e) {
+      debugPrint('Error loading 24h notification count: $e');
+    }
     if (!mounted) return;
     setState(() {
       _useFrontCamera = prefs.getBool('capture_use_front_camera') ?? false;
@@ -75,7 +88,42 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
           prefs.getBool(CallRecordingRepository.prefKeyAutoRecordEnabled) ?? true;
       _callAutoDelete15Days = autoDelete15;
       _callA11yEnabled = a11y;
+      _allNotifHistoryEnabled =
+          prefs.getBool('all_notifications_history_enabled') ?? true;
+      _notifHistory24hCount = historyCount;
     });
+  }
+
+  Future<void> _openNotificationHistory() async {
+    bool authenticated = false;
+    try {
+      final isAvailable =
+          await _localAuth.canCheckBiometrics ||
+          await _localAuth.isDeviceSupported();
+      if (isAvailable) {
+        authenticated = await _localAuth.authenticate(
+          localizedReason: 'Authenticate to view 24-hour notification history',
+          persistAcrossBackgrounding: true,
+          biometricOnly: false,
+        );
+      } else {
+        authenticated = true;
+      }
+    } catch (e) {
+      debugPrint('Notification history auth error: $e');
+    }
+
+    if (!authenticated || !mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) =>
+            const NotificationHistoryScreen(alreadyAuthenticated: true),
+      ),
+    );
+    if (mounted) {
+      _loadSettings();
+    }
   }
 
   Future<void> _saveSettings() async {
@@ -232,6 +280,41 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
                       title: 'Keyword & Contact Alerts',
                       subtitle: 'Notify when watched words or contacts appear',
                       trailing: const Icon(Icons.chevron_right, color: Colors.amberAccent),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: _openNotificationHistory,
+                    child: _buildSettingsTile(
+                      icon: Icons.history_rounded,
+                      title: '24h Notification History',
+                      subtitle: _allNotifHistoryEnabled
+                          ? 'Locked • $_notifHistory24hCount notification(s) in last 24h'
+                          : 'Paused • $_notifHistory24hCount saved in last 24h',
+                      trailing: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.lock_outline, size: 18, color: Colors.deepPurpleAccent),
+                          SizedBox(width: 4),
+                          Icon(Icons.chevron_right, color: Colors.deepPurpleAccent),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  _buildSettingsTile(
+                    icon: Icons.notifications_paused_outlined,
+                    title: 'Capture All Notifications (24h)',
+                    subtitle: 'Auto-deletes after 24 hours • Low battery impact',
+                    trailing: Switch(
+                      value: _allNotifHistoryEnabled,
+                      activeThumbColor: Colors.deepPurpleAccent,
+                      onChanged: (value) async {
+                        setState(() => _allNotifHistoryEnabled = value);
+                        final prefs = await SharedPreferences.getInstance();
+                        await prefs.setBool('all_notifications_history_enabled', value);
+                      },
                     ),
                   ),
                   const SizedBox(height: 24),

@@ -48,6 +48,11 @@ class NotificationListener : NotificationListenerService() {
         private const val INSTAGRAM_PACKAGE = "com.instagram.android"
         private const val NOTIFICATIONS_FILE = "pending_notifications.json"
         private const val MAX_QUEUE_SIZE = 2000
+        private const val PREF_ALL_NOTIF_HISTORY_ENABLED = "flutter.all_notifications_history_enabled"
+        private val appLabelCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+        private val appIconPathCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+        private val recentHistoryCache = LinkedHashMap<String, Long>()
+        private const val MAX_HISTORY_DEDUP_CACHE = 300
         
         @Volatile
         var isConnected = false
@@ -208,6 +213,18 @@ class NotificationListener : NotificationListenerService() {
 
         fun getMediaDir(context: Context): File {
             val dir = File(context.filesDir, "media")
+            if (!dir.exists()) dir.mkdirs()
+            return dir
+        }
+
+        fun getNotifHistoryAppIconsDir(context: Context): File {
+            val dir = File(context.filesDir, "notif_history_app_icons")
+            if (!dir.exists()) dir.mkdirs()
+            return dir
+        }
+
+        fun getNotifHistoryMediaDir(context: Context): File {
+            val dir = File(context.filesDir, "notif_history_media")
             if (!dir.exists()) dir.mkdirs()
             return dir
         }
@@ -524,6 +541,9 @@ class NotificationListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
+
+        // Lightweight rolling 24h archive for all apps (off WakeLock/MediaWatcher/JSON paths)
+        captureAllNotificationHistoryIfEnabled(sbn)
         
         val packageName = sbn.packageName ?: return
         
@@ -706,6 +726,337 @@ class NotificationListener : NotificationListenerService() {
             // Try to trigger auto-capture if enabled
             checkAutoCapture()
         }
+    }
+
+    /**
+     * Lightweight, low-battery capture of all non-ongoing/non-progress notifications
+     * into `notification_history` (24-hour rolling retention), including cached per-app
+     * icons, notification avatars, and 24-hour auto-cleaned picture previews.
+     * Never acquires a WakeLock or touches MediaWatcher/JSON queues.
+     */
+    private fun captureAllNotificationHistoryIfEnabled(sbn: StatusBarNotification) {
+        val packageName = sbn.packageName ?: return
+        if (packageName == applicationContext.packageName) return
+
+        val notification = sbn.notification ?: return
+        if ((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
+        if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+
+        val extras = notification.extras ?: return
+        if (extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0) > 0 ||
+            extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE, false)) {
+            return
+        }
+        if (!isUserUnlocked(this)) return
+
+        val notifKey = sbn.key
+        val postTime = if (sbn.postTime > 0L) sbn.postTime else System.currentTimeMillis()
+        val hasPicture = hasHistoryPictureExtra(extras)
+
+        nlsScope.launch {
+            try {
+                val prefs = applicationContext.getSharedPreferences(
+                    "FlutterSharedPreferences",
+                    Context.MODE_PRIVATE
+                )
+                if (!prefs.getBoolean(PREF_ALL_NOTIF_HISTORY_ENABLED, true)) return@launch
+
+                val (title, text) = extractHistoryTitleAndText(extras)
+                if (title.isBlank() && text.isBlank()) return@launch
+
+                val now = System.currentTimeMillis()
+                val dedupKey = "$packageName|$title|$text|$hasPicture"
+                val isDuplicate = synchronized(recentHistoryCache) {
+                    val prevTime = recentHistoryCache[dedupKey]
+                    if (prevTime != null && kotlin.math.abs(now - prevTime) <= 5000L) {
+                        true
+                    } else {
+                        recentHistoryCache.remove(dedupKey)
+                        recentHistoryCache[dedupKey] = now
+                        while (recentHistoryCache.size > MAX_HISTORY_DEDUP_CACHE) {
+                            val it = recentHistoryCache.entries.iterator()
+                            if (it.hasNext()) {
+                                it.next()
+                                it.remove()
+                            } else break
+                        }
+                        false
+                    }
+                }
+                if (isDuplicate) return@launch
+
+                val appName = resolveAppLabel(packageName)
+                val appIconPath = resolveAppIconPath(packageName)
+                val avatarPath = extractAndSaveHistoryAvatar(notification, extras, packageName, postTime)
+                val picturePath = if (hasPicture) {
+                    extractAndSaveHistoryPicture(extras, packageName, postTime)
+                } else {
+                    null
+                }
+                nativeDb?.insertNotificationHistory(
+                    packageName = packageName,
+                    appName = appName,
+                    title = title,
+                    text = text,
+                    timestampMs = postTime,
+                    notificationKey = notifKey,
+                    appIconPath = appIconPath,
+                    avatarPath = avatarPath,
+                    picturePath = picturePath
+                )
+            } catch (e: Exception) {
+                Log.d(TAG, "captureAllNotificationHistory skipped: ${e.message}")
+            }
+        }
+    }
+
+    private fun scaleDownBitmapIfNeeded(src: Bitmap, maxDim: Int): Pair<Bitmap, Boolean> {
+        val largest = kotlin.math.max(src.width, src.height)
+        if (largest <= maxDim) return Pair(src, false)
+        val scale = maxDim.toFloat() / largest.toFloat()
+        val targetW = (src.width * scale).toInt().coerceAtLeast(1)
+        val targetH = (src.height * scale).toInt().coerceAtLeast(1)
+        return Pair(Bitmap.createScaledBitmap(src, targetW, targetH, true), true)
+    }
+
+    private fun resolveAppIconPath(packageName: String): String? {
+        appIconPathCache[packageName]?.let { cached ->
+            if (File(cached).let { it.exists() && it.length() > 0L }) {
+                return cached
+            }
+        }
+        return try {
+            val safePkg = packageName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val iconsDir = getNotifHistoryAppIconsDir(applicationContext)
+            val iconFile = File(iconsDir, "$safePkg.png")
+            if (iconFile.exists() && iconFile.length() > 0L) {
+                if (appIconPathCache.size > 500) appIconPathCache.clear()
+                appIconPathCache[packageName] = iconFile.absolutePath
+                return iconFile.absolutePath
+            }
+
+            val drawable = applicationContext.packageManager.getApplicationIcon(packageName)
+            val rawBmp = drawableToBitmap(drawable, maxDim = 96) ?: return null
+            if (rawBmp.width <= 1 || rawBmp.height <= 1) return null
+            val (scaled, createdCopy) = scaleDownBitmapIfNeeded(rawBmp, 96)
+            val tmpFile = File(iconsDir, "$safePkg.png.tmp")
+            try {
+                FileOutputStream(tmpFile).use { fos ->
+                    scaled.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                    fos.flush()
+                }
+                if (!tmpFile.renameTo(iconFile)) {
+                    tmpFile.copyTo(iconFile, overwrite = true)
+                    tmpFile.delete()
+                }
+            } finally {
+                if (createdCopy && !scaled.isRecycled) {
+                    try { scaled.recycle() } catch (_: Exception) {}
+                }
+            }
+            if (iconFile.exists() && iconFile.length() > 0L) {
+                if (appIconPathCache.size > 500) appIconPathCache.clear()
+                appIconPathCache[packageName] = iconFile.absolutePath
+                iconFile.absolutePath
+            } else {
+                null
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "resolveAppIconPath failed ($packageName): ${e.message}")
+            null
+        }
+    }
+
+    private fun extractAndSaveHistoryAvatar(
+        notification: Notification,
+        extras: Bundle,
+        packageName: String,
+        timestamp: Long
+    ): String? {
+        return try {
+            var rawBmp: Bitmap? = null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val largeIcon = notification.getLargeIcon()
+                if (largeIcon != null) {
+                    val pkgContext = try {
+                        applicationContext.createPackageContext(packageName, Context.CONTEXT_IGNORE_SECURITY)
+                    } catch (_: Exception) { applicationContext }
+                    val drawable = try { largeIcon.loadDrawable(pkgContext) } catch (_: Exception) { null }
+                        ?: try { largeIcon.loadDrawable(applicationContext) } catch (_: Exception) { null }
+                    if (drawable != null) {
+                        rawBmp = drawableToBitmap(drawable, maxDim = 128)
+                    }
+                }
+            }
+            if (rawBmp == null) {
+                rawBmp = extractBitmapFromBundle(extras, "android.largeIcon", packageName, maxDim = 128)
+            }
+            if (rawBmp == null || rawBmp.width <= 1 || rawBmp.height <= 1) return null
+
+            val (scaled, createdCopy) = scaleDownBitmapIfNeeded(rawBmp, 128)
+            val mediaDir = getNotifHistoryMediaDir(applicationContext)
+            val file = File(mediaDir, "av_${timestamp}_${computeHash("$packageName|$timestamp|av")}.png")
+            try {
+                FileOutputStream(file).use { fos ->
+                    scaled.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                    fos.flush()
+                }
+            } finally {
+                if (createdCopy && !scaled.isRecycled) {
+                    try { scaled.recycle() } catch (_: Exception) {}
+                }
+            }
+            if (file.exists() && file.length() > 0L) file.absolutePath else null
+        } catch (e: Exception) {
+            Log.d(TAG, "extractAndSaveHistoryAvatar failed ($packageName): ${e.message}")
+            null
+        }
+    }
+
+    private fun hasHistoryPictureExtra(extras: Bundle): Boolean {
+        return extras.containsKey("android.pictureIcon") ||
+            extras.containsKey("android.picture") ||
+            extras.containsKey("android.backgroundImageUri") ||
+            extras.containsKey("android.messages")
+    }
+
+    private fun extractAndSaveHistoryPicture(
+        extras: Bundle,
+        packageName: String,
+        timestamp: Long
+    ): String? {
+        return try {
+            var rawBmp: Bitmap? = null
+            val pictureKeys = listOf(
+                "android.pictureIcon",
+                "android.picture",
+                "android.backgroundImageUri"
+            )
+            for (key in pictureKeys) {
+                val candidate = extractBitmapFromBundle(extras, key, packageName, maxDim = 720)
+                if (candidate != null && candidate.width > 1 && candidate.height > 1) {
+                    rawBmp = candidate
+                    break
+                }
+            }
+
+            if (rawBmp == null) {
+                @Suppress("DEPRECATION")
+                val rawMessages = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    extras.getParcelableArray("android.messages", Bundle::class.java)
+                } else {
+                    extras.getParcelableArray("android.messages")
+                }
+                val lastBundle = rawMessages?.lastOrNull() as? Bundle
+                if (lastBundle != null) {
+                    val lastMime = lastBundle.getString("type") ?: lastBundle.getString("dataMimeType")
+                    val msgUri = try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            lastBundle.getParcelable("uri", Uri::class.java)
+                                ?: lastBundle.getParcelable("dataUri", Uri::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            (lastBundle.getParcelable("uri") ?: lastBundle.getParcelable("dataUri"))
+                        }
+                    } catch (_: Exception) { null }
+
+                    if (msgUri != null) {
+                        val effectiveMime = lastMime ?: try {
+                            contentResolver.getType(msgUri)
+                        } catch (_: Exception) { null }
+                        if (effectiveMime == null || effectiveMime.startsWith("image/")) {
+                            rawBmp = try {
+                                contentResolver.openInputStream(msgUri)?.use { BitmapFactory.decodeStream(it) }
+                            } catch (_: Exception) { null }
+                        }
+                    }
+
+                    if (rawBmp == null) {
+                        rawBmp = extractBitmapFromBundle(lastBundle, "android.pictureIcon", packageName, maxDim = 720)
+                            ?: extractBitmapFromBundle(lastBundle, "android.picture", packageName, maxDim = 720)
+                    }
+                }
+            }
+
+            if (rawBmp == null || rawBmp.width <= 1 || rawBmp.height <= 1) return null
+
+            val (scaled, createdCopy) = scaleDownBitmapIfNeeded(rawBmp, 720)
+            val mediaDir = getNotifHistoryMediaDir(applicationContext)
+            val file = File(mediaDir, "pic_${timestamp}_${computeHash("$packageName|$timestamp|pic")}.jpg")
+            try {
+                FileOutputStream(file).use { fos ->
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+                    fos.flush()
+                }
+            } finally {
+                if (createdCopy && !scaled.isRecycled) {
+                    try { scaled.recycle() } catch (_: Exception) {}
+                }
+            }
+            if (file.exists() && file.length() > 0L) file.absolutePath else null
+        } catch (e: Exception) {
+            Log.d(TAG, "extractAndSaveHistoryPicture failed ($packageName): ${e.message}")
+            null
+        }
+    }
+
+    private fun extractHistoryTitleAndText(extras: Bundle): Pair<String, String> {
+        val title = (extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+            ?: extras.getCharSequence(Notification.EXTRA_TITLE_BIG)?.toString()
+            ?: "").trim()
+
+        var text = (extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+            ?: extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+            ?: "").trim()
+
+        if (text.isBlank()) {
+            val lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            if (!lines.isNullOrEmpty()) {
+                text = lines.asSequence()
+                    .mapNotNull { it?.toString()?.trim() }
+                    .filter { it.isNotEmpty() }
+                    .take(5)
+                    .joinToString("\n")
+            }
+        }
+
+        if (text.isBlank()) {
+            val rawMessages = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    extras.getParcelableArray("android.messages", Bundle::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    extras.getParcelableArray("android.messages")?.mapNotNull { it as? Bundle }?.toTypedArray()
+                }
+            } catch (_: Exception) { null }
+            val lastBundle = rawMessages?.lastOrNull()
+            if (lastBundle != null) {
+                text = (lastBundle.getCharSequence("text")?.toString() ?: "").trim()
+            }
+        }
+
+        return Pair(title, text)
+    }
+
+    private fun resolveAppLabel(packageName: String): String {
+        appLabelCache[packageName]?.let { return it }
+        val resolved = try {
+            val pm = applicationContext.packageManager
+            val info = pm.getApplicationInfo(packageName, 0)
+            pm.getApplicationLabel(info).toString().trim().ifEmpty { packageName }
+        } catch (_: Exception) {
+            val tail = packageName.substringAfterLast('.').trim()
+            if (tail.isNotEmpty()) {
+                tail.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+            } else {
+                packageName
+            }
+        }
+        if (appLabelCache.size > 500) {
+            appLabelCache.clear()
+        }
+        appLabelCache[packageName] = resolved
+        return resolved
     }
 
     private var lastAutoCaptureTime = 0L
@@ -922,13 +1273,13 @@ class NotificationListener : NotificationListenerService() {
      * Safely convert any Drawable into a standard ARGB_8888 Bitmap.
      * Handles BitmapDrawable, AdaptiveIconDrawable, VectorDrawable, and custom drawables.
      */
-    private fun drawableToBitmap(drawable: Drawable): Bitmap? {
+    private fun drawableToBitmap(drawable: Drawable, maxDim: Int = 256): Bitmap? {
         try {
             if (drawable is BitmapDrawable && drawable.bitmap != null) {
                 val bmp = drawable.bitmap
                 if (bmp.width > 1 && bmp.height > 1) {
-                    if (bmp.width <= 256 && bmp.height <= 256) return bmp
-                    val scale = 256f / Math.max(bmp.width, bmp.height)
+                    if (bmp.width <= maxDim && bmp.height <= maxDim) return bmp
+                    val scale = maxDim.toFloat() / Math.max(bmp.width, bmp.height)
                     val targetW = (bmp.width * scale).toInt().coerceAtLeast(1)
                     val targetH = (bmp.height * scale).toInt().coerceAtLeast(1)
                     return Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
@@ -938,15 +1289,15 @@ class NotificationListener : NotificationListenerService() {
             var height = if (drawable.intrinsicHeight > 0) drawable.intrinsicHeight else 192
             if (width <= 1 || height <= 1) return null
 
-            // Cap dimensions to 256x256 for notification icons/avatars to prevent multi-megabyte allocations
-            if (width > 256 || height > 256) {
+            // Cap dimensions to maxDim to prevent multi-megabyte allocations
+            if (width > maxDim || height > maxDim) {
                 val ratio = width.toFloat() / height.toFloat()
                 if (width > height) {
-                    width = 256
-                    height = (256 / ratio).toInt().coerceAtLeast(1)
+                    width = maxDim
+                    height = (maxDim / ratio).toInt().coerceAtLeast(1)
                 } else {
-                    height = 256
-                    width = (256 * ratio).toInt().coerceAtLeast(1)
+                    height = maxDim
+                    width = (maxDim * ratio).toInt().coerceAtLeast(1)
                 }
             }
 
@@ -965,7 +1316,12 @@ class NotificationListener : NotificationListenerService() {
      * Extract a Bitmap from a Bundle key, supporting Bitmap, Icon, Uri, and String URIs.
      * Compatible with Android 8 through 15 (including API 31+ pictureIcon and API 33+ typed parcelables).
      */
-    private fun extractBitmapFromBundle(bundle: Bundle, key: String, targetPackage: String? = null): Bitmap? {
+    private fun extractBitmapFromBundle(
+        bundle: Bundle,
+        key: String,
+        targetPackage: String? = null,
+        maxDim: Int = 256
+    ): Bitmap? {
         try {
             val value = bundle.get(key)
             if (value is Bitmap) {
@@ -1003,7 +1359,7 @@ class NotificationListener : NotificationListenerService() {
                 val drawable = try { value.loadDrawable(pkgContext) } catch (_: Exception) { null }
                     ?: try { value.loadDrawable(applicationContext) } catch (_: Exception) { null }
                 if (drawable != null) {
-                    val bmp = drawableToBitmap(drawable)
+                    val bmp = drawableToBitmap(drawable, maxDim)
                     if (bmp != null) return bmp
                 }
             }
@@ -1051,7 +1407,7 @@ class NotificationListener : NotificationListenerService() {
                     val drawable = try { icon.loadDrawable(pkgContext) } catch (_: Exception) { null }
                         ?: try { icon.loadDrawable(applicationContext) } catch (_: Exception) { null }
                     if (drawable != null) {
-                        val bmp = drawableToBitmap(drawable)
+                        val bmp = drawableToBitmap(drawable, maxDim)
                         if (bmp != null) return bmp
                     }
                 }
