@@ -2,6 +2,7 @@
 <resources>
     <string name="app_name">SilentSave</string>
     <string name="accessibility_service_description">SilentSave needs accessibility access to capture messages when WhatsApp or Instagram is open on screen. This helps capture messages that would otherwise be missed when notifications are suppressed.</string>
-    <string name="call_recorder_accessibility_label">SilentSave Auto Call Recorder</string>
-    <string name="call_recorder_accessibility_description">Allows SilentSave to automatically start microphone recording when a WhatsApp voice call connects and prompt screen capture when a WhatsApp video call connects, without reading screen text.</string>
+    <string name="call_recorder_accessibility_label">SilentSave Auto Call &amp; Volume Trigger</string>
+    <string name="call_recorder_accessibility_description">Allows SilentSave to automatically record WhatsApp voice calls and optionally trigger quick capture via hardware volume-button patterns, without reading screen text.</string>
+    <string name="qs_stealth_tile_label">Quick Capture</string>
 </resources>

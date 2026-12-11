@@ -1042,12 +1042,93 @@ class NotificationService with WidgetsBindingObserver {
     }
   }
 
+  /// Requests Android 13+ one-tap addition of the Quick Capture tile to Quick Settings.
+  /// Returns `'added'`, `'already_added'`, `'denied'`, `'manual_required'`, or `'error'`.
+  Future<String> requestAddQuickSettingsTile() async {
+    try {
+      return await platform.invokeMethod('requestAddQuickSettingsTile') as String? ?? 'error';
+    } catch (e) {
+      debugPrint('[NotificationService] requestAddQuickSettingsTile error: $e');
+      return 'error';
+    }
+  }
+
+  /// Refreshes the Quick Settings Tile subtitle/state when preferences change.
+  Future<bool> refreshQuickSettingsTile() async {
+    try {
+      return await platform.invokeMethod('refreshQuickSettingsTile') as bool? ?? false;
+    } catch (e) {
+      debugPrint('[NotificationService] refreshQuickSettingsTile error: $e');
+      return false;
+    }
+  }
+
+  /// Pins a discreet home-screen shortcut for the requested capture mode.
+  Future<bool> pinStealthShortcut({
+    required String mode,
+    String? label,
+  }) async {
+    try {
+      return await platform.invokeMethod('pinStealthShortcut', {
+        'mode': mode,
+        'label': label,
+      }) as bool? ?? false;
+    } catch (e) {
+      debugPrint('[NotificationService] pinStealthShortcut error: $e');
+      return false;
+    }
+  }
+
+  /// Returns device capabilities & live accessibility status for Stealth Triggers.
+  Future<Map<String, dynamic>> getStealthTriggerCapabilities() async {
+    try {
+      final result = await platform.invokeMapMethod<String, dynamic>(
+        'getStealthTriggerCapabilities',
+      );
+      return result ??
+          const {
+            'supportsOneTapTileAdd': false,
+            'supportsPinShortcut': false,
+            'accessibilityEnabled': false,
+          };
+    } catch (e) {
+      debugPrint('[NotificationService] getStealthTriggerCapabilities error: $e');
+      return const {
+        'supportsOneTapTileAdd': false,
+        'supportsPinShortcut': false,
+        'accessibilityEnabled': false,
+      };
+    }
+  }
+
+  /// Executes a test stealth trigger from the foreground app.
+  Future<bool> triggerStealthTest(String mode) async {
+    try {
+      return await platform.invokeMethod('triggerStealthTest', {
+        'mode': mode,
+      }) as bool? ?? false;
+    } catch (e) {
+      debugPrint('[NotificationService] triggerStealthTest error: $e');
+      return false;
+    }
+  }
+
   /// Opens any document (PDF, Word, CSV, etc.) using default viewer app via Android FileProvider.
   Future<bool> openFile(String filePath) async {
     try {
       return await platform.invokeMethod('openFile', {'filePath': filePath}) as bool? ?? false;
     } catch (e) {
       debugPrint('[NotificationService] openFile error: $e');
+      return false;
+    }
+  }
+
+  /// Opens an HTTP/HTTPS URL in the device's default browser.
+  Future<bool> openUrl(String url) async {
+    try {
+      return await platform.invokeMethod('openUrl', {'url': url}) as bool? ?? false;
+    } catch (e) {
+      debugPrint('[NotificationService] openUrl error: $e');
       return false;
     }
   }

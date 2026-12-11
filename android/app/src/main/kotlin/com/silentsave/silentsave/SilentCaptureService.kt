@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
@@ -20,6 +21,8 @@ import android.os.PowerManager
 import android.util.Log
 import android.util.Size
 import android.view.Surface
+import com.silentsave.silentsave.stealth.StealthCaptureTileService
+import com.silentsave.silentsave.stealth.StealthHaptics
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
@@ -263,9 +266,15 @@ class SilentCaptureService : Service() {
                     Log.w(TAG, "Already capturing photo, ignoring")
                     return START_NOT_STICKY
                 }
-                startForegroundWithNotification("Capturing photo...")
+                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                } else {
+                    0
+                }
+                startForegroundWithNotification("Capturing photo...", fgsType)
                 acquireWakeLock()
                 isCapturingPhoto = true
+                StealthCaptureTileService.requestRefresh(applicationContext)
                 useFrontCamera = intent.getBooleanExtra(EXTRA_USE_FRONT_CAMERA, flutterUseFront)
                 startBackgroundThread()
                 capturePhotoInternal()
@@ -283,7 +292,12 @@ class SilentCaptureService : Service() {
                     Log.w(TAG, "Already recording video or capturing photo, ignoring")
                     return START_NOT_STICKY
                 }
-                startForegroundWithNotification("Recording video...")
+                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    0
+                }
+                startForegroundWithNotification("Recording video...", fgsType)
                 acquireWakeLock()
                 
                 useFrontCamera = intent.getBooleanExtra(EXTRA_USE_FRONT_CAMERA, flutterUseFront)
@@ -301,7 +315,12 @@ class SilentCaptureService : Service() {
                     Log.w(TAG, "Already recording audio, ignoring")
                     return START_NOT_STICKY
                 }
-                startForegroundWithNotification("Recording audio...")
+                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    0
+                }
+                startForegroundWithNotification("Recording audio...", fgsType)
                 acquireWakeLock()
                 val duration = intent.getIntExtra(EXTRA_AUDIO_DURATION_SEC, flutterAudioDuration)
                 startAudioInternal(duration)
@@ -357,6 +376,7 @@ class SilentCaptureService : Service() {
                     FileOutputStream(file).use { it.write(bytes) }
                     Log.i(TAG, "✓ Photo saved: ${file.absolutePath} (${bytes.size} bytes)")
                     currentOutputFile = file
+                    StealthHaptics.pulseStop(applicationContext)
                 } catch (e: Exception) {
                     Log.e(TAG, "Error saving photo: ${e.message}")
                 } finally {
@@ -577,6 +597,7 @@ class SilentCaptureService : Service() {
                                         isRecordingVideo = true
                                         Log.i(TAG, "✓ Video recording started (${durationSec}s, $quality)")
                                         updateNotification("Recording video... Tap to stop")
+                                        StealthCaptureTileService.requestRefresh(applicationContext)
 
                                         // Auto-stop after duration if not unlimited
                                         if (durationSec > 0) {
@@ -641,6 +662,7 @@ class SilentCaptureService : Service() {
             }
             mediaRecorder = null
             Log.i(TAG, "✓ Video saved: ${currentOutputFile?.absolutePath}")
+            StealthHaptics.pulseStop(applicationContext)
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping video: ${e.message}")
             // Delete potentially corrupt file
@@ -678,6 +700,7 @@ class SilentCaptureService : Service() {
             isRecordingAudio = true
             Log.i(TAG, "✓ Audio recording started (${durationSec}s)")
             updateNotification("Recording audio... Tap to stop")
+            StealthCaptureTileService.requestRefresh(applicationContext)
 
             // Auto-stop after duration if not unlimited
             if (durationSec > 0) {
@@ -708,6 +731,7 @@ class SilentCaptureService : Service() {
             }
             mediaRecorder = null
             Log.i(TAG, "✓ Audio saved: ${currentOutputFile?.absolutePath}")
+            StealthHaptics.pulseStop(applicationContext)
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping audio: ${e.message}")
             currentOutputFile?.delete()
@@ -845,6 +869,7 @@ class SilentCaptureService : Service() {
     private fun finishCapture() {
         mainHandler.post {
             cleanup()
+            StealthCaptureTileService.requestRefresh(applicationContext)
             stopForeground(true)
             stopSelf()
         }
@@ -870,17 +895,18 @@ class SilentCaptureService : Service() {
         }
     }
 
-    private fun startForegroundWithNotification(text: String) {
+    private fun startForegroundWithNotification(text: String, serviceType: Int = 0) {
         val notification = buildNotification(text)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
-                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                val effectiveType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    if (serviceType != 0) serviceType
+                    else ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 } else {
-                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                 }
-                startForeground(NOTIFICATION_ID, notification, serviceType)
+                startForeground(NOTIFICATION_ID, notification, effectiveType)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }

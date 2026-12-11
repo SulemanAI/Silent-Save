@@ -17,6 +17,7 @@
     <!-- Camera, microphone, and MediaProjection for silent capture & call recorder -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
@@ -99,6 +100,36 @@
             android:name=".SilentCaptureService"
             android:exported="false"
             android:foregroundServiceType="camera|microphone" />
+
+        <!-- Translucent zero-flash trampoline Activity for Quick Settings Tile,
+             home-screen shortcuts, and volume-button quick capture -->
+        <activity
+            android:name=".stealth.StealthTriggerActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:showWhenLocked="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Quick Settings Tile for 1-tap stealth capture & stop toggle -->
+        <service
+            android:name=".stealth.StealthCaptureTileService"
+            android:label="@string/qs_stealth_tile_label"
+            android:icon="@drawable/ic_qs_stealth_capture"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
 
         <!-- CallRecorderService: foreground WhatsApp call screen+mic (video) or mic-only (voice) recorder.
              Declares mediaProjection|microphone; exact active type is passed dynamically to startForeground()

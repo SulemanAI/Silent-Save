@@ -7,6 +7,7 @@ import 'package:video_player/video_player.dart';
 import 'package:audioplayers/audioplayers.dart';
 import '../services/notification_service.dart';
 import '../widgets/zoomable_image.dart';
+import 'stealth_triggers_screen.dart';
 import 'trash_screen.dart';
 
 /// Screen that displays all silently captured photos, videos, and audio recordings.
@@ -332,6 +333,21 @@ class _CaptureScreenState extends State<CaptureScreen> with SingleTickerProvider
                 ),
               ]
             : [
+                IconButton(
+                  icon: const Icon(Icons.bolt_rounded, color: Colors.amberAccent),
+                  tooltip: 'Stealth Triggers',
+                  onPressed: () async {
+                    await Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const StealthTriggersScreen(),
+                      ),
+                    );
+                    if (mounted) {
+                      _loadData();
+                    }
+                  },
+                ),
                 InkWell(
                   onTap: _loadData,
                   onLongPress: () {

@@ -17,6 +17,10 @@ import android.service.notification.NotificationListenerService
 import android.util.Log
 
 import androidx.work.*
+import com.silentsave.silentsave.callrecorder.CallRecorderAccessibilityService
+import com.silentsave.silentsave.stealth.StealthCaptureTileService
+import com.silentsave.silentsave.stealth.StealthShortcutManager
+import com.silentsave.silentsave.stealth.StealthTriggerDispatcher
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -185,6 +189,9 @@ class MainActivity : FlutterFragmentActivity() {
             it.register(flutterEngine)
         }
 
+        // Publish launcher long-press stealth capture shortcuts
+        StealthShortcutManager.publishDynamicShortcuts(applicationContext)
+
         Log.d(TAG, "Configuring Flutter engine")
 
         // Start the foreground KeepAliveService to prevent OEM battery kill
@@ -324,6 +331,27 @@ class MainActivity : FlutterFragmentActivity() {
                     val data = getMediaQueue()
                     Log.d(TAG, "Returning ${data.size} media queue entries")
                     result.success(data)
+                }
+
+                // ── Open external URL in default browser ─────────────────────────────
+                "openUrl" -> {
+                    val url = call.argument<String>("url")?.trim()
+                    if (url != null &&
+                        (url.startsWith("http://", ignoreCase = true) ||
+                            url.startsWith("https://", ignoreCase = true))) {
+                        try {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(intent)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "openUrl error: ${e.message}")
+                            result.success(false)
+                        }
+                    } else {
+                        result.error("INVALID_ARGS", "Invalid or missing URL", null)
+                    }
                 }
 
                 // ── Open document/file via FileProvider in default viewer app ────────
@@ -494,6 +522,38 @@ class MainActivity : FlutterFragmentActivity() {
                         this, android.Manifest.permission.RECORD_AUDIO
                     ) == android.content.pm.PackageManager.PERMISSION_GRANTED
                     result.success(granted)
+                }
+                "requestAddQuickSettingsTile" -> {
+                    StealthShortcutManager.requestAddQuickSettingsTile(this) { status ->
+                        runOnUiThread {
+                            result.success(status)
+                        }
+                    }
+                }
+                "refreshQuickSettingsTile" -> {
+                    StealthCaptureTileService.requestRefresh(applicationContext)
+                    result.success(true)
+                }
+                "isPinShortcutSupported" -> {
+                    result.success(StealthShortcutManager.isPinShortcutSupported(applicationContext))
+                }
+                "pinStealthShortcut" -> {
+                    val mode = call.argument<String>("mode") ?: StealthTriggerDispatcher.MODE_PHOTO
+                    val label = call.argument<String>("label")
+                    val ok = StealthShortcutManager.pinShortcut(applicationContext, mode, label)
+                    result.success(ok)
+                }
+                "getStealthTriggerCapabilities" -> {
+                    result.success(mapOf(
+                        "supportsOneTapTileAdd" to (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU),
+                        "supportsPinShortcut" to StealthShortcutManager.isPinShortcutSupported(applicationContext),
+                        "accessibilityEnabled" to CallRecorderAccessibilityService.isEnabled(applicationContext)
+                    ))
+                }
+                "triggerStealthTest" -> {
+                    val mode = call.argument<String>("mode") ?: StealthTriggerDispatcher.MODE_PHOTO
+                    val ok = StealthTriggerDispatcher.execute(this, mode)
+                    result.success(ok)
                 }
                 "showKeywordAlertNotification" -> {
                     showKeywordAlertNotification(

@@ -12,9 +12,15 @@ import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import com.silentsave.silentsave.SilentCaptureService
+import com.silentsave.silentsave.stealth.StealthTriggerActivity
+import com.silentsave.silentsave.stealth.StealthTriggerDispatcher
+import com.silentsave.silentsave.stealth.StealthTriggerPrefs
+import com.silentsave.silentsave.stealth.VolumeButtonTriggerDetector
 
 /**
  * Lightweight Android [AccessibilityService] for Option 1 (Zero-Tap Voice Call Auto-Recording
@@ -114,6 +120,34 @@ class CallRecorderAccessibilityService : AccessibilityService() {
     }
 
     private var overlayView: View? = null
+    private val volumeDetector = VolumeButtonTriggerDetector()
+
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        if (event == null || !StealthTriggerPrefs.isVolumeTriggerEnabled(this)) {
+            return super.onKeyEvent(event)
+        }
+        if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) {
+            return super.onKeyEvent(event)
+        }
+
+        val keyCode = event.keyCode
+        if (keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return super.onKeyEvent(event)
+        }
+
+        val pattern = StealthTriggerPrefs.getVolumePattern(this)
+        if (volumeDetector.onKeyDown(keyCode, pattern)) {
+            Log.i(TAG, "Volume trigger pattern matched ($pattern)")
+            if (SilentCaptureService.isRecordingVideo || SilentCaptureService.isRecordingAudio) {
+                StealthTriggerDispatcher.execute(this, StealthTriggerDispatcher.MODE_STOP)
+            } else {
+                val actionMode = StealthTriggerPrefs.getVolumeAction(this)
+                startActivity(StealthTriggerActivity.createIntent(this, actionMode))
+            }
+        }
+        // Always pass key events through so normal volume control keeps working.
+        return false
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()

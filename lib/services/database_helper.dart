@@ -3019,6 +3019,170 @@ class DatabaseHelper {
     _deleteHistoryMediaFiles(rows);
     return db.delete('notification_history');
   }
+
+  Future<MessageModel> _decryptMessageIfNeeded(
+    MessageModel msg,
+    bool isEncrypted,
+  ) async {
+    if (!isEncrypted) return msg;
+    try {
+      final decrypted = await _encryptionService.decrypt(msg.message);
+      return MessageModel(
+        id: msg.id,
+        sender: msg.sender,
+        message: decrypted,
+        app: msg.app,
+        timestamp: msg.timestamp,
+        isDeleted: msg.isDeleted,
+        isRead: msg.isRead,
+        isSaved: msg.isSaved,
+        senderName: msg.senderName,
+        isGroupChat: msg.isGroupChat,
+        avatarPath: msg.avatarPath,
+        mediaPath: msg.mediaPath,
+      );
+    } catch (_) {
+      return msg;
+    }
+  }
+
+  /// Returns all non-deleted archived media messages across every conversation,
+  /// ordered newest-first, optionally filtered by timestamp bounds and app.
+  Future<List<MessageModel>> getAllMediaMessages({
+    int? startMs,
+    int? endMs,
+    String? appFilter,
+  }) async {
+    final db = await database;
+    final conditions = <String>[
+      'isDeleted = 0',
+      'mediaPath IS NOT NULL',
+      "mediaPath != ''",
+    ];
+    final whereArgs = <Object?>[];
+
+    if (startMs != null) {
+      conditions.add('timestamp >= ?');
+      whereArgs.add(startMs);
+    }
+    if (endMs != null) {
+      conditions.add('timestamp <= ?');
+      whereArgs.add(endMs);
+    }
+    final cleanApp = appFilter?.trim().toLowerCase();
+    if (cleanApp != null && cleanApp.isNotEmpty) {
+      conditions.add('LOWER(app) LIKE ?');
+      whereArgs.add('%$cleanApp%');
+    }
+
+    final rows = await db.rawQuery('''
+      SELECT *
+      FROM messages
+      WHERE ${conditions.join(' AND ')}
+      GROUP BY timestamp, message, mediaPath
+      ORDER BY timestamp DESC
+      ''', whereArgs);
+
+    final isEncrypted = await _encryptionService.isEncryptionEnabled();
+    if (isEncrypted) {
+      await _encryptionService.initializeEncryption();
+    }
+
+    final results = <MessageModel>[];
+    for (final row in rows) {
+      final model = MessageModel.fromMap(row);
+      results.add(await _decryptMessageIfNeeded(model, isEncrypted));
+    }
+    return results;
+  }
+
+  /// Returns non-deleted messages across every conversation that contain
+  /// `http://`, `https://`, or `www.` URLs, ordered newest-first.
+  Future<List<MessageModel>> getAllLinkCandidateMessages({
+    int? startMs,
+    int? endMs,
+    String? appFilter,
+  }) async {
+    final db = await database;
+    final conditions = <String>['isDeleted = 0'];
+    final whereArgs = <Object?>[];
+
+    if (startMs != null) {
+      conditions.add('timestamp >= ?');
+      whereArgs.add(startMs);
+    }
+    if (endMs != null) {
+      conditions.add('timestamp <= ?');
+      whereArgs.add(endMs);
+    }
+    final cleanApp = appFilter?.trim().toLowerCase();
+    if (cleanApp != null && cleanApp.isNotEmpty) {
+      conditions.add('LOWER(app) LIKE ?');
+      whereArgs.add('%$cleanApp%');
+    }
+
+    final isEncrypted = await _encryptionService.isEncryptionEnabled();
+    if (!isEncrypted) {
+      conditions.add(
+        "(LOWER(message) LIKE '%http://%' OR LOWER(message) LIKE '%https://%' OR LOWER(message) LIKE '%www.%')",
+      );
+      final rows = await db.rawQuery('''
+        SELECT *
+        FROM messages
+        WHERE ${conditions.join(' AND ')}
+        GROUP BY sender, app, timestamp, message
+        ORDER BY timestamp DESC
+        ''', whereArgs);
+      return rows.map((row) => MessageModel.fromMap(row)).toList();
+    }
+
+    await _encryptionService.initializeEncryption();
+    final rows = await db.query(
+      'messages',
+      where: conditions.join(' AND '),
+      whereArgs: whereArgs,
+      orderBy: 'timestamp DESC',
+    );
+
+    final results = <MessageModel>[];
+    final seen = <String>{};
+    for (final row in rows) {
+      final decryptedModel = await _decryptMessageIfNeeded(
+        MessageModel.fromMap(row),
+        true,
+      );
+      final lower = decryptedModel.message.toLowerCase();
+      if (!lower.contains('http://') &&
+          !lower.contains('https://') &&
+          !lower.contains('www.')) {
+        continue;
+      }
+      final dedupKey =
+          '${decryptedModel.sender}||${decryptedModel.app}||${decryptedModel.timestamp.millisecondsSinceEpoch}||${decryptedModel.message}';
+      if (seen.add(dedupKey)) {
+        results.add(decryptedModel);
+      }
+    }
+    return results;
+  }
+
+  /// Returns total number of distinct active media files archived across all chats.
+  Future<int> getGlobalMediaCount() async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT COUNT(*) as count
+      FROM (
+        SELECT 1
+        FROM messages
+        WHERE isDeleted = 0
+          AND mediaPath IS NOT NULL
+          AND mediaPath != ''
+        GROUP BY timestamp, message, mediaPath
+      )
+      ''');
+    if (rows.isEmpty) return 0;
+    return (rows.first['count'] as num? ?? 0).toInt();
+  }
 }
 
 class _DedupEntry {

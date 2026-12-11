@@ -7,10 +7,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:local_auth/local_auth.dart';
 import '../call_recorder/models/call_recording.dart';
 import '../call_recorder/repositories/call_recording_repository.dart';
+import '../models/stealth_trigger_config.dart';
 import '../services/database_helper.dart';
 import 'keyword_alerts_screen.dart';
+import 'media_hub_screen.dart';
 import 'notification_history_screen.dart';
 import 'stats_screen.dart';
+import 'stealth_triggers_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -43,6 +46,8 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
   final LocalAuthentication _localAuth = LocalAuthentication();
   bool _allNotifHistoryEnabled = true;
   int _notifHistory24hCount = 0;
+  int _mediaHubCount = 0;
+  StealthTriggerConfig _stealthConfig = const StealthTriggerConfig();
 
   @override
   void initState() {
@@ -75,6 +80,13 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
     } catch (e) {
       debugPrint('Error loading 24h notification count: $e');
     }
+    int mediaHubCount = 0;
+    try {
+      mediaHubCount = await DatabaseHelper.instance.getGlobalMediaCount();
+    } catch (e) {
+      debugPrint('Error loading global media count: $e');
+    }
+    final stealthConfig = await StealthTriggerConfig.load(prefs);
     if (!mounted) return;
     setState(() {
       _useFrontCamera = prefs.getBool('capture_use_front_camera') ?? false;
@@ -91,6 +103,8 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
       _allNotifHistoryEnabled =
           prefs.getBool('all_notifications_history_enabled') ?? true;
       _notifHistory24hCount = historyCount;
+      _mediaHubCount = mediaHubCount;
+      _stealthConfig = stealthConfig;
     });
   }
 
@@ -269,6 +283,27 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
                   const SizedBox(height: 10),
                   InkWell(
                     borderRadius: BorderRadius.circular(12),
+                    onTap: () async {
+                      await Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (context) => const MediaHubScreen()),
+                      );
+                      if (mounted) {
+                        _loadSettings();
+                      }
+                    },
+                    child: _buildSettingsTile(
+                      icon: Icons.perm_media_rounded,
+                      title: 'Media & Links Hub',
+                      subtitle: _mediaHubCount > 0
+                          ? '$_mediaHubCount archived files • Photos, videos, audio, docs & links'
+                          : 'Browse photos, videos, voice notes, docs & links',
+                      trailing: const Icon(Icons.chevron_right, color: Colors.cyanAccent),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(12),
                     onTap: () {
                       Navigator.push(
                         context,
@@ -325,7 +360,29 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
                     style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white),
                   ),
                   const SizedBox(height: 16),
-                  
+
+                  InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: () async {
+                      await Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (context) => const StealthTriggersScreen(),
+                        ),
+                      );
+                      if (mounted) {
+                        _loadSettings();
+                      }
+                    },
+                    child: _buildSettingsTile(
+                      icon: Icons.bolt_rounded,
+                      title: 'Quick-Access Stealth Triggers',
+                      subtitle: _stealthConfig.settingsSummary,
+                      trailing: const Icon(Icons.chevron_right, color: Colors.amberAccent),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+
                   // Camera selection
                   _buildSettingsTile(
                     icon: Icons.flip_camera_android,
