@@ -155,7 +155,11 @@ void main() {
       expect(flutterDb.isOpen, isTrue);
 
       final postVersion = await flutterDb.rawQuery('PRAGMA user_version');
-      expect(postVersion.first.values.first, 12);
+      expect(postVersion.first.values.first, 13);
+
+      final msgColsInfo = await flutterDb.rawQuery('PRAGMA table_info(messages)');
+      final msgColNames = msgColsInfo.map((r) => r['name']).toSet();
+      expect(msgColNames, contains('isOutgoing'));
 
       final notifHistoryTable = await flutterDb.rawQuery(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='notification_history'",

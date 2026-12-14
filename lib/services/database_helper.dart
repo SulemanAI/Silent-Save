@@ -42,7 +42,7 @@ class DatabaseHelper {
 
     final db = await openDatabase(
       path,
-      version: 12, // v12: added app_icon_path, avatar_path, picture_path to notification_history
+      version: 13, // v13: added isOutgoing to messages for Ghost Reply
       onConfigure: (db) async {
         // Set busy_timeout FIRST so that any concurrent native writes wait up to 15s instead of aborting
         await db.rawQuery('PRAGMA busy_timeout = 15000;');
@@ -447,6 +447,12 @@ class DatabaseHelper {
         );
         debugPrint('[DatabaseHelper] Added missing column: isSaved');
       }
+      if (!columnNames.contains('isOutgoing')) {
+        await db.execute(
+          'ALTER TABLE messages ADD COLUMN isOutgoing INTEGER DEFAULT 0',
+        );
+        debugPrint('[DatabaseHelper] Added missing column: isOutgoing');
+      }
     } catch (e) {
       debugPrint('[DatabaseHelper] _ensureColumns error: $e');
     }
@@ -532,6 +538,13 @@ class DatabaseHelper {
         ON messages(isSaved, timestamp)
       ''');
     }
+    if (oldVersion < 13) {
+      try {
+        await db.execute(
+          'ALTER TABLE messages ADD COLUMN isOutgoing INTEGER DEFAULT 0',
+        );
+      } catch (_) {}
+    }
   }
 
   Future<void> _createDB(Database db, int version) async {
@@ -548,7 +561,8 @@ class DatabaseHelper {
         isGroupChat INTEGER DEFAULT 0,
         avatarPath TEXT,
         mediaPath TEXT,
-        isSaved INTEGER DEFAULT 0
+        isSaved INTEGER DEFAULT 0,
+        isOutgoing INTEGER DEFAULT 0
       )
     ''');
 
@@ -669,6 +683,7 @@ class DatabaseHelper {
       isGroupChat: message.isGroupChat,
       avatarPath: message.avatarPath,
       mediaPath: message.mediaPath,
+      isOutgoing: message.isOutgoing,
     );
 
     final result = await db.insert('messages', messageToInsert.toMap());
@@ -739,6 +754,7 @@ class DatabaseHelper {
             isGroupChat: message.isGroupChat,
             avatarPath: message.avatarPath,
             mediaPath: message.mediaPath,
+            isOutgoing: message.isOutgoing,
           );
 
           await txn.insert('messages', messageToInsert.toMap());
@@ -883,6 +899,7 @@ class DatabaseHelper {
             isGroupChat: messages[i].isGroupChat,
             avatarPath: messages[i].avatarPath,
             mediaPath: messages[i].mediaPath,
+            isOutgoing: messages[i].isOutgoing,
           );
         } catch (e) {
           // If decryption fails, keep original
@@ -930,6 +947,7 @@ class DatabaseHelper {
             isGroupChat: messages[i].isGroupChat,
             avatarPath: messages[i].avatarPath,
             mediaPath: messages[i].mediaPath,
+            isOutgoing: messages[i].isOutgoing,
           );
         } catch (e) {
           // If decryption fails, keep original
@@ -1329,6 +1347,7 @@ class DatabaseHelper {
         m.isGroupChat,
         m.avatarPath,
         m.mediaPath as lastMediaPath,
+        COALESCE(m.isOutgoing, 0) as lastIsOutgoing,
         (SELECT COUNT(*) FROM (
           SELECT m2.message, m2.timestamp, COALESCE(m2.mediaPath, '') as mediaKey
           FROM messages m2
@@ -1434,6 +1453,7 @@ class DatabaseHelper {
             isGroupChat: messages[i].isGroupChat,
             avatarPath: messages[i].avatarPath,
             mediaPath: messages[i].mediaPath,
+            isOutgoing: messages[i].isOutgoing,
           );
 
           // Filter by query on decrypted content
@@ -3040,6 +3060,7 @@ class DatabaseHelper {
         isGroupChat: msg.isGroupChat,
         avatarPath: msg.avatarPath,
         mediaPath: msg.mediaPath,
+        isOutgoing: msg.isOutgoing,
       );
     } catch (_) {
       return msg;

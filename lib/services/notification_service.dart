@@ -1113,6 +1113,43 @@ class NotificationService with WidgetsBindingObserver {
     }
   }
 
+  /// Checks whether a live notification `RemoteInput` reply token is cached
+  /// for ([app], [sender]).
+  Future<Map<String, dynamic>> canGhostReply({
+    required String app,
+    required String sender,
+  }) async {
+    try {
+      final result = await platform.invokeMapMethod<String, dynamic>(
+        'canGhostReply',
+        {'app': app, 'sender': sender},
+      );
+      return result ?? const {'available': false};
+    } catch (e) {
+      debugPrint('[NotificationService] canGhostReply error: $e');
+      return const {'available': false};
+    }
+  }
+
+  /// Sends a stealth quick reply through Android's cached notification
+  /// `RemoteInput` without opening the source app.
+  Future<Map<String, dynamic>> sendGhostReply({
+    required String app,
+    required String sender,
+    required String message,
+  }) async {
+    try {
+      final result = await platform.invokeMapMethod<String, dynamic>(
+        'sendGhostReply',
+        {'app': app, 'sender': sender, 'message': message},
+      );
+      return result ?? const {'success': false, 'status': 'error'};
+    } catch (e) {
+      debugPrint('[NotificationService] sendGhostReply error: $e');
+      return const {'success': false, 'status': 'error'};
+    }
+  }
+
   /// Opens any document (PDF, Word, CSV, etc.) using default viewer app via Android FileProvider.
   Future<bool> openFile(String filePath) async {
     try {

@@ -14,6 +14,7 @@ class MessageModel {
   final String? avatarPath; // Path to sender's profile picture
   final String?
   mediaPath; // Path to saved media image (photo/sticker/video thumb)
+  final bool? isOutgoing; // True when sent via Ghost Reply from SilentSave
 
   MessageModel({
     this.id,
@@ -28,6 +29,7 @@ class MessageModel {
     this.isGroupChat = false,
     this.avatarPath,
     this.mediaPath,
+    this.isOutgoing = false,
   });
 
   Map<String, dynamic> toMap() {
@@ -42,6 +44,7 @@ class MessageModel {
       'isSaved': isSaved == true ? 1 : 0,
       'senderName': senderName ?? sender,
       'isGroupChat': isGroupChat == true ? 1 : 0,
+      'isOutgoing': isOutgoing == true ? 1 : 0,
     };
     // Only include avatarPath if it has a value, to avoid errors
     // when the column doesn't exist yet in older databases
@@ -78,6 +81,7 @@ class MessageModel {
       isGroupChat: map['isGroupChat'] == 1,
       avatarPath: map['avatarPath'],
       mediaPath: map['mediaPath'],
+      isOutgoing: map['isOutgoing'] == 1,
     );
   }
 }

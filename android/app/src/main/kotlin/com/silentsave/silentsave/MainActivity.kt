@@ -555,6 +555,23 @@ class MainActivity : FlutterFragmentActivity() {
                     val ok = StealthTriggerDispatcher.execute(this, mode)
                     result.success(ok)
                 }
+                "canGhostReply" -> {
+                    val app = call.argument<String>("app") ?: ""
+                    val sender = call.argument<String>("sender") ?: ""
+                    var availability = GhostReplyCache.getAvailability(app, sender)
+                    if (availability["available"] != true) {
+                        NotificationListener.refreshGhostReplyCacheFromActive()
+                        availability = GhostReplyCache.getAvailability(app, sender)
+                    }
+                    result.success(availability)
+                }
+                "sendGhostReply" -> {
+                    val app = call.argument<String>("app") ?: ""
+                    val sender = call.argument<String>("sender") ?: ""
+                    val message = call.argument<String>("message") ?: ""
+                    val response = GhostReplyCache.sendReply(applicationContext, app, sender, message)
+                    result.success(response)
+                }
                 "showKeywordAlertNotification" -> {
                     showKeywordAlertNotification(
                         context = applicationContext,

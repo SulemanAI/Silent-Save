@@ -926,6 +926,7 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
   }
 
   Widget _buildActivitySection() {
+    final displayedDays = _dailyCounts.length > 14 ? 14 : _dailyCounts.length;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -961,7 +962,7 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
-                  '${_dailyCounts.length} active days',
+                  '$displayedDays ${displayedDays == 1 ? 'active day' : 'active days'}',
                   style: const TextStyle(color: Colors.white70, fontSize: 11),
                 ),
               ),

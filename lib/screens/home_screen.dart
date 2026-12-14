@@ -1591,9 +1591,14 @@ class _HomeScreenState extends State<HomeScreen>
         ? lastMessage
         : _formatConversationLastMessage(lastMessage, lastMediaPath);
 
-    // Build preview text with sender name for group chats
+    // Build preview text with sender name for group chats (or "You:" for Ghost Reply)
     String previewText = displayMessage;
-    if (isGroupChat && lastSenderName.isNotEmpty && lastSenderName != sender) {
+    final bool isOutgoing = conversation['lastIsOutgoing'] == 1;
+    if (isOutgoing) {
+      previewText = 'You: $displayMessage';
+    } else if (isGroupChat &&
+        lastSenderName.isNotEmpty &&
+        lastSenderName != sender) {
       previewText = '$lastSenderName: $displayMessage';
     }
 

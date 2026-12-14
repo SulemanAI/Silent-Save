@@ -31,7 +31,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
     companion object {
         private const val TAG = "NativeDB"
         private const val DB_NAME = "silentsave.db"
-        private const val DB_VERSION = 12 // v12: notification_history app_icon_path, avatar_path, picture_path
+        private const val DB_VERSION = 13 // v13: added isOutgoing to messages for Ghost Reply
 
         @Volatile
         private var INSTANCE: NativeDatabaseHelper? = null
@@ -156,7 +156,8 @@ class NativeDatabaseHelper private constructor(context: Context) {
                     isGroupChat INTEGER DEFAULT 0,
                     avatarPath TEXT,
                     mediaPath TEXT,
-                    isSaved INTEGER DEFAULT 0
+                    isSaved INTEGER DEFAULT 0,
+                    isOutgoing INTEGER DEFAULT 0
                 )
             """.trimIndent())
 
@@ -329,7 +330,8 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 "isGroupChat" to "INTEGER DEFAULT 0",
                 "avatarPath" to "TEXT",
                 "mediaPath" to "TEXT",
-                "isSaved" to "INTEGER DEFAULT 0"
+                "isSaved" to "INTEGER DEFAULT 0",
+                "isOutgoing" to "INTEGER DEFAULT 0"
             )
 
             for ((name, type) in requiredColumns) {

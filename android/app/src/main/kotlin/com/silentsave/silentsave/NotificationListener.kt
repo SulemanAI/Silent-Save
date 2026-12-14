@@ -56,6 +56,55 @@ class NotificationListener : NotificationListenerService() {
         
         @Volatile
         var isConnected = false
+
+        @Volatile
+        var activeInstance: NotificationListener? = null
+
+        private fun resolveChatTitle(packageName: String, extras: Bundle): Pair<String, Boolean> {
+            val rawConversationTitle = extras.getCharSequence("android.conversationTitle")?.toString()
+            val rawAndroidTitle = extras.getCharSequence("android.title")?.toString() ?: ""
+
+            val hasIsGroupKey = extras.containsKey("android.isGroupConversation")
+            val isExplicitGroup = hasIsGroupKey && extras.getBoolean("android.isGroupConversation")
+            val isGroupChat = if (packageName == INSTAGRAM_PACKAGE) {
+                isExplicitGroup
+            } else {
+                isExplicitGroup || (rawConversationTitle != null && !hasIsGroupKey)
+            }
+
+            val rawTitle = if (packageName == INSTAGRAM_PACKAGE && !isGroupChat) {
+                if (rawConversationTitle != null && rawAndroidTitle.startsWith("$rawConversationTitle: ")) {
+                    rawAndroidTitle.removePrefix("$rawConversationTitle: ").trim()
+                } else if (rawAndroidTitle.isNotBlank()) {
+                    rawAndroidTitle
+                } else {
+                    rawConversationTitle ?: ""
+                }
+            } else {
+                rawConversationTitle ?: rawAndroidTitle
+            }
+            return Pair(cleanGroupName(rawTitle, extras), isGroupChat)
+        }
+
+        fun refreshGhostReplyCacheFromActive() {
+            val instance = activeInstance ?: return
+            try {
+                val active = instance.activeNotifications ?: return
+                for (sbn in active) {
+                    val pkg = sbn.packageName ?: continue
+                    if (pkg != WHATSAPP_PACKAGE &&
+                        pkg != WHATSAPP_BUSINESS_PACKAGE &&
+                        pkg != INSTAGRAM_PACKAGE
+                    ) continue
+                    val notif = sbn.notification ?: continue
+                    val extras = notif.extras ?: continue
+                    val (title, _) = resolveChatTitle(pkg, extras)
+                    GhostReplyCache.captureFromNotification(pkg, title, notif)
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "refreshGhostReplyCacheFromActive failed: ${e.message}")
+            }
+        }
         
         // Dedup: Use LinkedHashSet for proper FIFO eviction order
         // Store SHA-256 hashes instead of full strings to save memory
@@ -420,6 +469,7 @@ class NotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         isConnected = true
+        activeInstance = this
         Log.i(TAG, "=== NotificationListener CONNECTED ===")
         
         if (isUserUnlocked(this)) {
@@ -463,6 +513,7 @@ class NotificationListener : NotificationListenerService() {
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         isConnected = false
+        activeInstance = null
         Log.w(TAG, "=== NotificationListener DISCONNECTED ===")
         
         persistProcessedIds()
@@ -494,6 +545,7 @@ class NotificationListener : NotificationListenerService() {
     }
 
     override fun onDestroy() {
+        activeInstance = null
         if (isUnlockReceiverRegistered) {
             try {
                 unregisterReceiver(unlockReceiver)
@@ -647,38 +699,19 @@ class NotificationListener : NotificationListenerService() {
         }
 
         // Extract core fields — clean the group name to remove dynamic count suffixes
-        val rawConversationTitle = extras.getCharSequence("android.conversationTitle")?.toString()
-        val rawAndroidTitle = extras.getCharSequence("android.title")?.toString() ?: ""
-
-        val hasIsGroupKey = extras.containsKey("android.isGroupConversation")
-        val isExplicitGroup = hasIsGroupKey && extras.getBoolean("android.isGroupConversation")
-        val isGroupChat = if (packageName == INSTAGRAM_PACKAGE) {
-            isExplicitGroup
-        } else {
-            isExplicitGroup || (rawConversationTitle != null && !hasIsGroupKey)
-        }
-
-        val rawTitle = if (packageName == INSTAGRAM_PACKAGE && !isGroupChat) {
-            // For 1-on-1 Instagram DMs, android.conversationTitle is the logged-in user's own handle.
-            // android.title contains the other person's name, or "handle: SenderName".
-            if (rawConversationTitle != null && rawAndroidTitle.startsWith("$rawConversationTitle: ")) {
-                rawAndroidTitle.removePrefix("$rawConversationTitle: ").trim()
-            } else if (rawAndroidTitle.isNotBlank()) {
-                rawAndroidTitle
-            } else {
-                rawConversationTitle ?: ""
-            }
-        } else {
-            rawConversationTitle ?: rawAndroidTitle
-        }
-        val title = cleanGroupName(rawTitle, extras)
+        val (title, isGroupChat) = resolveChatTitle(packageName, extras)
         
-        Log.d(TAG, "Title: '$title', rawTitle: '$rawTitle', isGroupChat: $isGroupChat")
+        Log.d(TAG, "Title: '$title', isGroupChat: $isGroupChat")
         
         // Skip system/empty notifications
         if (!shouldProcessNotification(packageName, title, extras)) {
             Log.d(TAG, "Skipping: shouldProcessNotification returned false")
             return
+        }
+
+        // Cache RemoteInput action for Ghost Reply (Stealth Quick Reply)
+        if (GhostReplyCache.captureFromNotification(packageName, title, notification)) {
+            MainActivity.notifyFlutterMessageOrMediaUpdated()
         }
 
         // ── ZERO-TOUCH AUTO-DOWNLOAD TRIGGER ─────────────────────────────
@@ -2086,6 +2119,15 @@ class NotificationListener : NotificationListenerService() {
                         bundle.getParcelable<android.app.Person>("sender_person")
                     } else null
                 } catch (e: Exception) { null }
+
+                if (GhostReplyCache.wasRecentlySent(packageName, title, msgText) ||
+                    (msgSender == null && senderPerson == null &&
+                        GhostReplyCache.hasRecentSentReply(packageName, title))
+                ) {
+                    Log.d(TAG, "Skipping Ghost Reply echo in MessagingStyle for '$title'")
+                    continue
+                }
+
                 val senderName = msgSender ?: senderPerson?.name?.toString() ?: title
                 
                 // Dedup check
@@ -2201,6 +2243,10 @@ class NotificationListener : NotificationListenerService() {
                 hadValidLines = true
                 
                 val (senderName, actualMessage) = extractSenderFromText(lineText, title, isGroupChat)
+                if (GhostReplyCache.wasRecentlySent(packageName, title, actualMessage)) {
+                    Log.d(TAG, "Skipping Ghost Reply echo in textLines for '$title'")
+                    continue
+                }
                 
                 // Use title+text+postTime as dedup key — deliberately excludes the
                 // array index. WhatsApp/Instagram keep all prior messages in the
@@ -2278,6 +2324,10 @@ class NotificationListener : NotificationListenerService() {
             
             val newest = history.first()?.toString()
             if (newest.isNullOrBlank()) return 0
+            if (GhostReplyCache.wasRecentlySent(packageName, title, newest)) {
+                Log.d(TAG, "Skipping Ghost Reply echo in remoteInputHistory for '$title'")
+                return -1
+            }
             
             return saveNotification(
                 method = "onNotificationReceived",
@@ -2330,6 +2380,10 @@ class NotificationListener : NotificationListenerService() {
         if (packageName == INSTAGRAM_PACKAGE && title.equals("Instagram", ignoreCase = true)) {
             val (sender, message) = extractSenderFromText(text, title, false)
             val resolvedTitle = if (sender != "Instagram") sender else title
+            if (GhostReplyCache.wasRecentlySent(packageName, resolvedTitle, message)) {
+                Log.d(TAG, "Skipping Ghost Reply echo in single IG message for '$resolvedTitle'")
+                return 0
+            }
             return saveNotification(
                 method = "onNotificationReceived",
                 title = resolvedTitle, text = message,
@@ -2340,6 +2394,10 @@ class NotificationListener : NotificationListenerService() {
         }
         
         val (senderName, actualMessage) = extractSenderFromText(text, title, isGroupChat)
+        if (GhostReplyCache.wasRecentlySent(packageName, title, actualMessage)) {
+            Log.d(TAG, "Skipping Ghost Reply echo in single message for '$title'")
+            return 0
+        }
         
         return saveNotification(
             method = "onNotificationReceived",

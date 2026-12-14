@@ -22,6 +22,14 @@ class ConversationScreen extends StatefulWidget {
   final String app;
   final String? initialAvatarPath;
   final int? initialMessageId;
+  final Future<Map<String, dynamic>> Function(String app, String sender)?
+  canGhostReplyOverride;
+  final Future<Map<String, dynamic>> Function(
+    String app,
+    String sender,
+    String message,
+  )?
+  sendGhostReplyOverride;
 
   const ConversationScreen({
     super.key,
@@ -29,6 +37,8 @@ class ConversationScreen extends StatefulWidget {
     required this.app,
     this.initialAvatarPath,
     this.initialMessageId,
+    this.canGhostReplyOverride,
+    this.sendGhostReplyOverride,
   });
 
   @override
@@ -112,6 +122,12 @@ class _ConversationScreenState extends State<ConversationScreen>
   bool _isLoadingMore = false;
   static const int _pageSize = 25;
 
+  // Ghost Reply (Stealth Quick Reply)
+  final TextEditingController _replyController = TextEditingController();
+  bool _canGhostReply = false;
+  bool _isSendingGhostReply = false;
+  bool _isCheckingGhostReply = false;
+
   @override
   void initState() {
     super.initState();
@@ -122,6 +138,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     _itemPositionsListener.itemPositions.addListener(_scrollListener);
     _avatarPath = widget.initialAvatarPath;
     _loadMessages();
+    _refreshGhostReplyStatus();
   }
 
   @override
@@ -132,6 +149,7 @@ class _ConversationScreenState extends State<ConversationScreen>
     );
     WidgetsBinding.instance.removeObserver(this);
     _searchController.dispose();
+    _replyController.dispose();
     super.dispose();
   }
 
@@ -152,6 +170,7 @@ class _ConversationScreenState extends State<ConversationScreen>
   void _onNewMessageReceived() {
     if (mounted) {
       _loadMessages(isSilent: true);
+      _refreshGhostReplyStatus();
     }
   }
 
@@ -159,7 +178,131 @@ class _ConversationScreenState extends State<ConversationScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _loadMessages();
+      _refreshGhostReplyStatus();
     }
+  }
+
+  Future<void> _refreshGhostReplyStatus() async {
+    if (_isCheckingGhostReply) return;
+    _isCheckingGhostReply = true;
+    try {
+      final result = widget.canGhostReplyOverride != null
+          ? await widget.canGhostReplyOverride!(widget.app, widget.sender)
+          : await NotificationService.instance.canGhostReply(
+              app: widget.app,
+              sender: widget.sender,
+            );
+      final available = result['available'] == true;
+      if (mounted && available != _canGhostReply) {
+        setState(() => _canGhostReply = available);
+      }
+    } catch (e) {
+      debugPrint('[ConversationScreen] Ghost Reply check error: $e');
+    } finally {
+      _isCheckingGhostReply = false;
+    }
+  }
+
+  Future<void> _sendGhostReply() async {
+    final text = _replyController.text.trim();
+    if (text.isEmpty || _isSendingGhostReply) return;
+
+    setState(() => _isSendingGhostReply = true);
+    try {
+      final result = widget.sendGhostReplyOverride != null
+          ? await widget.sendGhostReplyOverride!(
+              widget.app,
+              widget.sender,
+              text,
+            )
+          : await NotificationService.instance.sendGhostReply(
+              app: widget.app,
+              sender: widget.sender,
+              message: text,
+            );
+
+      if (!mounted) return;
+      final success = result['success'] == true;
+      final status = result['status']?.toString() ?? 'error';
+
+      if (success) {
+        _replyController.clear();
+        await DatabaseHelper.instance.insertMessage(
+          MessageModel(
+            sender: widget.sender,
+            senderName: 'You',
+            message: text,
+            app: widget.app,
+            timestamp: DateTime.now(),
+            isRead: true,
+            isGroupChat: _isGroupChat,
+            avatarPath: _avatarPath,
+            isOutgoing: true,
+          ),
+        );
+        NotificationService.instance.newMessageNotifier.value++;
+        await _loadMessages(isSilent: true);
+      } else if (status == 'expired' || status == 'no_token') {
+        setState(() => _canGhostReply = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Reply session expired — waiting for next notification from this chat.',
+            ),
+          ),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not send Ghost Reply')),
+        );
+      }
+    } catch (e) {
+      debugPrint('[ConversationScreen] Ghost Reply send error: $e');
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not send Ghost Reply')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isSendingGhostReply = false);
+      }
+    }
+  }
+
+  void _showGhostReplyInfoDialog() {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: Colors.grey.shade900,
+        title: const Row(
+          children: [
+            Icon(Icons.visibility_off_rounded, color: Colors.tealAccent),
+            SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Ghost Reply',
+                style: TextStyle(color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+        content: const Text(
+          'Replies are dispatched directly through Android\'s notification reply action:\n\n'
+          '• Stays Offline (does not open WhatsApp/Instagram)\n'
+          '• Freezes Last Seen & hides "typing…"\n'
+          '• Unlocks whenever this chat has an active notification\n\n'
+          'Note: WhatsApp still sends blue ticks when replying unless Read Receipts are turned off in WhatsApp Privacy Settings.',
+          style: TextStyle(color: Colors.white70, height: 1.4, fontSize: 13),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Got It'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _loadMessages({bool isSilent = false}) async {
@@ -1652,18 +1795,187 @@ class _ConversationScreenState extends State<ConversationScreen>
             end: Alignment.bottomCenter,
           ),
         ),
-        child: _isLoading
-            ? const Center(
-                child: CircularProgressIndicator(
-                  valueColor: AlwaysStoppedAnimation<Color>(Colors.deepPurple),
-                ),
+        child: Column(
+          children: [
+            Expanded(
+              child: _isLoading
+                  ? const Center(
+                      child: CircularProgressIndicator(
+                        valueColor: AlwaysStoppedAnimation<Color>(
+                          Colors.deepPurple,
+                        ),
+                      ),
+                    )
+                  : _messages.isEmpty
+                  ? _buildEmptyState(
+                      'No messages yet',
+                      'Messages from ${_sanitizeText(widget.sender)} will appear here',
+                    )
+                  : _buildMessageList(),
+            ),
+            if (!_isSelectionMode) _buildGhostReplyBar(),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGhostReplyBar() {
+    return SafeArea(
+      top: false,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+        decoration: BoxDecoration(
+          color: Colors.grey.shade900.withValues(alpha: 0.95),
+          border: Border(
+            top: BorderSide(color: Colors.grey.shade800),
+          ),
+        ),
+        child: _canGhostReply
+            ? Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 8,
+                        height: 8,
+                        decoration: const BoxDecoration(
+                          color: Colors.tealAccent,
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      const Expanded(
+                        child: Text(
+                          'Ghost Reply ready • Stays offline',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Colors.tealAccent,
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      InkWell(
+                        borderRadius: BorderRadius.circular(12),
+                        onTap: _showGhostReplyInfoDialog,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 4,
+                            vertical: 2,
+                          ),
+                          child: Icon(
+                            Icons.info_outline,
+                            size: 16,
+                            color: Colors.grey.shade400,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _replyController,
+                          minLines: 1,
+                          maxLines: 4,
+                          textInputAction: TextInputAction.send,
+                          onSubmitted: (_) => _sendGhostReply(),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 14,
+                          ),
+                          decoration: InputDecoration(
+                            hintText: 'Ghost reply...',
+                            hintStyle: TextStyle(
+                              color: Colors.grey.shade500,
+                              fontSize: 14,
+                            ),
+                            isDense: true,
+                            filled: true,
+                            fillColor: Colors.grey.shade800.withValues(
+                              alpha: 0.75,
+                            ),
+                            contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 10,
+                            ),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(22),
+                              borderSide: BorderSide.none,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Material(
+                        color: Colors.tealAccent.shade700,
+                        shape: const CircleBorder(),
+                        child: InkWell(
+                          customBorder: const CircleBorder(),
+                          onTap: _isSendingGhostReply ? null : _sendGhostReply,
+                          child: SizedBox(
+                            width: 42,
+                            height: 42,
+                            child: Center(
+                              child: _isSendingGhostReply
+                                  ? const SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: Colors.white,
+                                      ),
+                                    )
+                                  : const Icon(
+                                      Icons.send_rounded,
+                                      color: Colors.white,
+                                      size: 20,
+                                    ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               )
-            : _messages.isEmpty
-            ? _buildEmptyState(
-                'No messages yet',
-                'Messages from ${_sanitizeText(widget.sender)} will appear here',
-              )
-            : _buildMessageList(),
+            : Row(
+                children: [
+                  Icon(
+                    Icons.visibility_off_outlined,
+                    size: 16,
+                    color: Colors.grey.shade500,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Ghost Reply unlocks when a new notification arrives',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Colors.grey.shade400,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(
+                      Icons.refresh,
+                      size: 18,
+                      color: Colors.grey.shade400,
+                    ),
+                    tooltip: 'Check Ghost Reply availability',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _refreshGhostReplyStatus,
+                  ),
+                ],
+              ),
       ),
     );
   }
@@ -2275,18 +2587,23 @@ class _ConversationScreenState extends State<ConversationScreen>
     bool isSelected = false,
   }) {
     final senderName = _sanitizeText(message.senderName ?? message.sender);
+    final isOutgoing = message.isOutgoing == true;
 
     // Determine if we should show the sender name header
     // Show it in group chats when the sender changes from the previous message
-    bool showSenderHeader = _isGroupChat && senderName != previousSenderName;
+    bool showSenderHeader =
+        !isOutgoing && _isGroupChat && senderName != previousSenderName;
 
     // Get sender color for group chats
     final senderColor = _getSenderColor(senderName);
+    final maxBubbleWidth = MediaQuery.of(context).size.width * 0.78;
 
     return Padding(
       padding: EdgeInsets.only(bottom: 4, top: showSenderHeader ? 12 : 0),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: isOutgoing
+            ? CrossAxisAlignment.end
+            : CrossAxisAlignment.start,
         children: [
           // Sender name header for group chats
           if (showSenderHeader) ...[
@@ -2314,109 +2631,143 @@ class _ConversationScreenState extends State<ConversationScreen>
             ),
           ],
           // Message bubble — long press to select
-          GestureDetector(
-            onLongPress: () {
-              if (message.id != null) {
-                if (_isSelectionMode) {
-                  _showMessageOptions(context, message);
-                } else {
-                  setState(() {
-                    _isSelectionMode = true;
-                    _selectedMessageIds.add(message.id!);
-                  });
-                }
-              } else {
-                _showMessageOptions(context, message);
-              }
-            },
-            onTap: () {
-              if (_isSelectionMode && message.id != null) {
-                _toggleSelection(message.id!);
-              }
-            },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-              decoration: BoxDecoration(
-                gradient: isSelected
-                    ? LinearGradient(
-                        colors: [
-                          Colors.blue.shade800.withValues(alpha: 0.8),
-                          Colors.blue.shade900.withValues(alpha: 0.6),
-                        ],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      )
-                    : isCurrentMatch
-                    ? LinearGradient(
-                        colors: [
-                          Colors.orange.shade800.withValues(alpha: 0.9),
-                          Colors.deepOrange.shade900.withValues(alpha: 0.8),
-                        ],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      )
-                    : LinearGradient(
-                        colors: _isGroupChat
-                            ? [
-                                senderColor.withValues(alpha: 0.15),
-                                senderColor.withValues(alpha: 0.08),
-                              ]
-                            : [
-                                Colors.deepPurple.shade800.withValues(
-                                  alpha: 0.5,
-                                ),
-                                Colors.purple.shade900.withValues(alpha: 0.3),
-                              ],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(
-                  color: isSelected
-                      ? Colors.blueAccent
-                      : isCurrentMatch
-                      ? Colors.orangeAccent
-                      : _isGroupChat
-                      ? senderColor.withValues(alpha: 0.3)
-                      : Colors.deepPurple.shade600.withValues(alpha: 0.3),
-                  width: (isCurrentMatch || isSelected) ? 2 : 1,
-                ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // ── Media content: real image OR placeholder ──────────────
-                  _buildMediaContent(message, isCurrentMatch),
-                  // ── Timestamp + read tick ─────────────────────────────────
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
+          Align(
+            alignment: isOutgoing ? Alignment.centerRight : Alignment.centerLeft,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: maxBubbleWidth),
+              child: GestureDetector(
+                onLongPress: () {
+                  if (message.id != null) {
+                    if (_isSelectionMode) {
+                      _showMessageOptions(context, message);
+                    } else {
+                      setState(() {
+                        _isSelectionMode = true;
+                        _selectedMessageIds.add(message.id!);
+                      });
+                    }
+                  } else {
+                    _showMessageOptions(context, message);
+                  }
+                },
+                onTap: () {
+                  if (_isSelectionMode && message.id != null) {
+                    _toggleSelection(message.id!);
+                  }
+                },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  decoration: BoxDecoration(
+                    gradient: isSelected
+                        ? LinearGradient(
+                            colors: [
+                              Colors.blue.shade800.withValues(alpha: 0.8),
+                              Colors.blue.shade900.withValues(alpha: 0.6),
+                            ],
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                          )
+                        : isCurrentMatch
+                        ? LinearGradient(
+                            colors: [
+                              Colors.orange.shade800.withValues(alpha: 0.9),
+                              Colors.deepOrange.shade900.withValues(alpha: 0.8),
+                            ],
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                          )
+                        : isOutgoing
+                        ? LinearGradient(
+                            colors: [
+                              Colors.teal.shade800.withValues(alpha: 0.72),
+                              Colors.deepPurple.shade800.withValues(
+                                alpha: 0.65,
+                              ),
+                            ],
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                          )
+                        : LinearGradient(
+                            colors: _isGroupChat
+                                ? [
+                                    senderColor.withValues(alpha: 0.15),
+                                    senderColor.withValues(alpha: 0.08),
+                                  ]
+                                : [
+                                    Colors.deepPurple.shade800.withValues(
+                                      alpha: 0.5,
+                                    ),
+                                    Colors.purple.shade900.withValues(
+                                      alpha: 0.3,
+                                    ),
+                                  ],
+                            begin: Alignment.topLeft,
+                            end: Alignment.bottomRight,
+                          ),
+                    borderRadius: BorderRadius.circular(16),
+                    border: Border.all(
+                      color: isSelected
+                          ? Colors.blueAccent
+                          : isCurrentMatch
+                          ? Colors.orangeAccent
+                          : isOutgoing
+                          ? Colors.tealAccent.withValues(alpha: 0.45)
+                          : _isGroupChat
+                          ? senderColor.withValues(alpha: 0.3)
+                          : Colors.deepPurple.shade600.withValues(alpha: 0.3),
+                      width: (isCurrentMatch || isSelected) ? 2 : 1,
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        _formatMessageTime(message.timestamp),
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: Colors.grey.shade500,
-                        ),
+                      // ── Media content: real image OR placeholder ──────────────
+                      _buildMediaContent(message, isCurrentMatch),
+                      // ── Timestamp + read tick ─────────────────────────────────
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          if (isOutgoing) ...[
+                            const Icon(
+                              Icons.visibility_off_rounded,
+                              size: 12,
+                              color: Colors.tealAccent,
+                            ),
+                            const SizedBox(width: 4),
+                          ],
+                          Text(
+                            _formatMessageTime(message.timestamp),
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: Colors.grey.shade500,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Icon(
+                            message.isRead == true
+                                ? Icons.done_all
+                                : Icons.done,
+                            size: 14,
+                            color: message.isRead == true
+                                ? Colors.blue.shade300
+                                : Colors.grey.shade600,
+                          ),
+                          if (message.isSaved == true) ...[
+                            const SizedBox(width: 5),
+                            Icon(
+                              Icons.bookmark,
+                              size: 14,
+                              color: Colors.amber.shade300,
+                            ),
+                          ],
+                        ],
                       ),
-                      const SizedBox(width: 6),
-                      Icon(
-                        message.isRead == true ? Icons.done_all : Icons.done,
-                        size: 14,
-                        color: message.isRead == true
-                            ? Colors.blue.shade300
-                            : Colors.grey.shade600,
-                      ),
-                      if (message.isSaved == true) ...[
-                        const SizedBox(width: 5),
-                        Icon(
-                          Icons.bookmark,
-                          size: 14,
-                          color: Colors.amber.shade300,
-                        ),
-                      ],
                     ],
                   ),
-                ],
+                ),
               ),
             ),
           ),
