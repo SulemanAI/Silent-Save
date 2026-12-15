@@ -2,14 +2,17 @@ package com.silentsave.silentsave.callrecorder
 
 import android.Manifest
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.silentsave.silentsave.BackgroundBridge
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
@@ -42,6 +45,7 @@ class CallRecorderChannelHandler(private val activity: Activity) :
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
     private var eventSink: EventChannel.EventSink? = null
+    private var crossProcessReceiver: BroadcastReceiver? = null
 
     // Pending single-session MediaProjection consent request (re-requested every session per Android 14 rules)
     private var pendingProjectionResult: MethodChannel.Result? = null
@@ -52,6 +56,7 @@ class CallRecorderChannelHandler(private val activity: Activity) :
     }
 
     fun register(flutterEngine: FlutterEngine) {
+        CallRecorderEventBus.appContext = appContext
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         methodChannel = MethodChannel(messenger, METHOD_CHANNEL_NAME).also {
             it.setMethodCallHandler(this)
@@ -60,10 +65,10 @@ class CallRecorderChannelHandler(private val activity: Activity) :
             it.setStreamHandler(this)
         }
 
-        // Proactively recover any partial staging file left by an earlier process kill
+        // Proactively recover any partial staging file left by an earlier process kill inside `:bg`
         bgExecutor.execute {
             try {
-                repository.recoverInterruptedRecordings()
+                BackgroundBridge.recoverInterruptedRecordings(appContext)
             } catch (e: Exception) {
                 Log.w(TAG, "Startup recovery check warning: ${e.message}")
             }
@@ -71,6 +76,7 @@ class CallRecorderChannelHandler(private val activity: Activity) :
     }
 
     fun dispose() {
+        unregisterCrossProcessReceiver()
         CallRecorderEventBus.removeListener(busListener)
         methodChannel?.setMethodCallHandler(null)
         eventChannel?.setStreamHandler(null)
@@ -80,6 +86,36 @@ class CallRecorderChannelHandler(private val activity: Activity) :
         bgExecutor.shutdown()
     }
 
+    private fun registerCrossProcessReceiver() {
+        unregisterCrossProcessReceiver()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != BackgroundBridge.ACTION_CALL_RECORDER_EVENT) return
+                val senderPid = intent.getIntExtra(BackgroundBridge.EXTRA_SENDER_PID, -1)
+                if (senderPid == android.os.Process.myPid()) return
+                val payload = intent.getStringExtra(BackgroundBridge.EXTRA_PAYLOAD_JSON) ?: return
+                val map = CallRecorderEventBus.parseEventMapFromJson(payload) ?: return
+                eventSink?.success(map)
+            }
+        }
+        ContextCompat.registerReceiver(
+            appContext,
+            receiver,
+            IntentFilter(BackgroundBridge.ACTION_CALL_RECORDER_EVENT),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        crossProcessReceiver = receiver
+    }
+
+    private fun unregisterCrossProcessReceiver() {
+        crossProcessReceiver?.let {
+            try {
+                appContext.unregisterReceiver(it)
+            } catch (_: Exception) {}
+        }
+        crossProcessReceiver = null
+    }
+
     // ──────────────────────────────────────────────────────────────────────
     // EventChannel.StreamHandler
     // ──────────────────────────────────────────────────────────────────────
@@ -87,23 +123,18 @@ class CallRecorderChannelHandler(private val activity: Activity) :
     override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
         eventSink = events
         CallRecorderEventBus.addListener(busListener)
-        // Immediately push current snapshot so UI syncs if service is already recording
-        if (CallRecorderService.isActivelyRecording) {
-            events?.success(
-                RecorderEvent(
-                    state = RecorderState.RECORDING,
-                    mode = CallRecorderService.activeMode,
-                    audioSource = CallRecorderService.activeAudioSource,
-                    elapsedMs = CallRecorderService.currentElapsedMs(),
-                    fileName = CallRecorderService.activeFileName
-                ).toMap()
-            )
+        registerCrossProcessReceiver()
+        // Immediately push current snapshot from `:bg` so UI syncs if service is already recording
+        val stateMap = BackgroundBridge.getCallRecordingState(appContext)
+        if (stateMap["isRecording"] == true) {
+            events?.success(stateMap)
         } else {
             events?.success(RecorderEvent(state = RecorderState.IDLE).toMap())
         }
     }
 
     override fun onCancel(arguments: Any?) {
+        unregisterCrossProcessReceiver()
         CallRecorderEventBus.removeListener(busListener)
         eventSink = null
     }
@@ -117,22 +148,12 @@ class CallRecorderChannelHandler(private val activity: Activity) :
             "startRecording" -> handleStartRecording(call, result)
 
             "stopRecording" -> {
-                CallRecorderService.requestStop(appContext)
+                BackgroundBridge.stopCallRecording(appContext)
                 result.success(true)
             }
 
             "getRecordingState" -> {
-                val active = CallRecorderService.isActivelyRecording
-                result.success(
-                    mapOf(
-                        "isRecording" to active,
-                        "state" to if (active) RecorderState.RECORDING.wireValue else RecorderState.IDLE.wireValue,
-                        "mode" to CallRecorderService.activeMode?.wireValue,
-                        "audioSource" to CallRecorderService.activeAudioSource?.wireValue,
-                        "elapsedMs" to CallRecorderService.currentElapsedMs(),
-                        "fileName" to CallRecorderService.activeFileName
-                    )
-                )
+                result.success(BackgroundBridge.getCallRecordingState(appContext))
             }
 
             "listRecordings" -> {
@@ -238,7 +259,7 @@ class CallRecorderChannelHandler(private val activity: Activity) :
     }
 
     private fun handleStartRecording(call: MethodCall, result: MethodChannel.Result) {
-        if (CallRecorderService.isActivelyRecording) {
+        if (BackgroundBridge.getCallRecordingState(appContext)["isRecording"] == true) {
             result.success(true)
             return
         }

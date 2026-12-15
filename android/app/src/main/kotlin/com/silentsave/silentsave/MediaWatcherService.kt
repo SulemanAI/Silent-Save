@@ -148,15 +148,19 @@ class MediaWatcherService : Service() {
             context.stopService(Intent(context, MediaWatcherService::class.java))
         }
 
+        fun saveSafUriAndStart(context: Context, treeUri: Uri) {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putString(PREF_SAF_URI, treeUri.toString()).commit()
+            Log.i(TAG, "SAF URI persisted: $treeUri")
+            start(context.applicationContext)
+        }
+
         fun onSafUriGranted(context: Context, treeUri: Uri) {
             try {
                 context.contentResolver.takePersistableUriPermission(
                     treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
-                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    .edit().putString(PREF_SAF_URI, treeUri.toString()).apply()
-                Log.i(TAG, "SAF URI persisted: $treeUri")
-                start(context)
+                saveSafUriAndStart(context, treeUri)
             } catch (e: SecurityException) {
                 Log.e(TAG, "SAF persist failed (OEM restriction?): ${e.message}")
             } catch (e: Exception) {

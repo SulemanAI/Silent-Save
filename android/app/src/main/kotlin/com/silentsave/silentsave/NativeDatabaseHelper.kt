@@ -450,7 +450,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 if (canCheckWaitingMedia && isMediaPlaceholderText(message) && app.contains("whatsapp")) {
                     linkWaitingMediaToMessage(rowId, sender, senderName, message, timestampMs, existingDb = database)
                 }
-                MainActivity.notifyFlutterMessageOrMediaUpdated()
+                MainActivity.notifyFlutterMessageOrMediaUpdated(appContext)
             }
             return rowId
         } catch (e: Exception) {
@@ -960,7 +960,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
 
         if (insertedCount > 0) {
             Log.i(TAG, "✓ Batch inserted $insertedCount/${messages.size} messages")
-            MainActivity.notifyFlutterMessageOrMediaUpdated()
+            MainActivity.notifyFlutterMessageOrMediaUpdated(appContext)
         }
         return insertedIds
     }
@@ -1006,7 +1006,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
                     }
                     database.update("media_attachments", attachVals, "file_path = ?", arrayOf(mediaPath))
                 } catch (_: Exception) {}
-                MainActivity.notifyFlutterMessageOrMediaUpdated()
+                MainActivity.notifyFlutterMessageOrMediaUpdated(appContext)
             }
         } catch (e: Exception) {
             Log.d(TAG, "updateMediaPathIfMissing skipped: ${e.message}")
@@ -1191,7 +1191,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
                 } finally {
                     database.endTransaction()
                 }
-                MainActivity.notifyFlutterMessageOrMediaUpdated()
+                MainActivity.notifyFlutterMessageOrMediaUpdated(appContext)
             }
         } catch (e: Exception) {
             Log.d(TAG, "linkWaitingMediaToMessage skipped: ${e.message}")
@@ -1443,7 +1443,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
 
                     database.setTransactionSuccessful()
                     Log.i(TAG, "✓ Natively matched and linked media $mediaType to msg $matchedMessageId ($matchedSenderName)")
-                    MainActivity.notifyFlutterMessageOrMediaUpdated()
+                    MainActivity.notifyFlutterMessageOrMediaUpdated(appContext)
                     return true
                 } finally {
                     database.endTransaction()
@@ -1525,7 +1525,7 @@ class NativeDatabaseHelper private constructor(context: Context) {
                     database.insertWithOnConflict("media_attachments", null, attachValues, SQLiteDatabase.CONFLICT_REPLACE)
                     database.setTransactionSuccessful()
                     Log.i(TAG, "✓ linkExtractedMediaToMessage linked $mediaPath to msg #$targetId ($title)")
-                    MainActivity.notifyFlutterMessageOrMediaUpdated()
+                    MainActivity.notifyFlutterMessageOrMediaUpdated(appContext)
                     return true
                 }
             } finally {

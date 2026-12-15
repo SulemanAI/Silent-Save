@@ -68,7 +68,8 @@
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
             android:exported="true"
             android:stopWithTask="false"
-            android:directBootAware="true">
+            android:directBootAware="true"
+            android:process=":bg">
             <intent-filter>
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
@@ -79,7 +80,8 @@
             android:name=".KeepAliveService"
             android:exported="false"
             android:stopWithTask="false"
-            android:foregroundServiceType="specialUse">
+            android:foregroundServiceType="specialUse"
+            android:process=":bg">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local notification backup, unread safety log, and media reconciliation" />
@@ -93,13 +95,15 @@
         <service
             android:name=".MediaWatcherService"
             android:exported="false"
-            android:stopWithTask="false" />
+            android:stopWithTask="false"
+            android:process=":bg" />
 
         <!-- SilentCaptureService: headless photo/video/audio capture -->
         <service
             android:name=".SilentCaptureService"
             android:exported="false"
-            android:foregroundServiceType="camera|microphone" />
+            android:foregroundServiceType="camera|microphone"
+            android:process=":bg" />
 
         <!-- Translucent zero-flash trampoline Activity for Quick Settings Tile,
              home-screen shortcuts, and volume-button quick capture -->
@@ -111,7 +115,8 @@
             android:launchMode="singleInstance"
             android:taskAffinity=""
             android:showWhenLocked="true"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:process=":bg" />
 
         <!-- Quick Settings Tile for 1-tap stealth capture & stop toggle -->
         <service
@@ -119,7 +124,8 @@
             android:label="@string/qs_stealth_tile_label"
             android:icon="@drawable/ic_qs_stealth_capture"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
-            android:exported="true">
+            android:exported="true"
+            android:process=":bg">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
@@ -138,7 +144,8 @@
             android:name=".callrecorder.CallRecorderService"
             android:exported="false"
             android:stopWithTask="false"
-            android:foregroundServiceType="mediaProjection|microphone" />
+            android:foregroundServiceType="mediaProjection|microphone"
+            android:process=":bg" />
 
         <!-- Invisible trampoline Activity for 1-tap WhatsApp video call MediaProjection prompt -->
         <activity
@@ -148,7 +155,8 @@
             android:launchMode="singleInstance"
             android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar"
-            android:configChanges="orientation|keyboardHidden|screenSize|smallestScreenSize|screenLayout|uiMode" />
+            android:configChanges="orientation|keyboardHidden|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:process=":bg" />
 
         <!-- Option 1 AccessibilityService: grants Android 11-14 background microphone eligibility
              for 0-tap WhatsApp voice call auto-recording (canRetrieveWindowContent="false"). -->
@@ -157,7 +165,8 @@
             android:label="@string/call_recorder_accessibility_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
             android:exported="true"
-            android:stopWithTask="false">
+            android:stopWithTask="false"
+            android:process=":bg">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
@@ -179,6 +188,13 @@
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
             </intent-filter>
         </receiver>
+
+        <!-- Unexported IPC bridge ContentProvider running inside :bg -->
+        <provider
+            android:name=".BackgroundBridgeProvider"
+            android:authorities="${applicationId}.bg_bridge"
+            android:exported="false"
+            android:process=":bg" />
 
         <!-- Cleanup Worker -->
         <provider

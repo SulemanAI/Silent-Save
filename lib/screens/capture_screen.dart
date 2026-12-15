@@ -532,6 +532,7 @@ class _CaptureScreenState extends State<CaptureScreen> with SingleTickerProvider
                 Image.file(
                   File(path),
                   fit: BoxFit.cover,
+                  cacheWidth: 360,
                   errorBuilder: (_, __, ___) => Container(
                     color: Colors.grey.shade800,
                     child: const Icon(Icons.broken_image, color: Colors.grey),

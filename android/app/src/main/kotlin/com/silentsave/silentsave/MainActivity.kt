@@ -1,12 +1,14 @@
 package com.silentsave.silentsave
 
 import android.app.Activity
+import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -15,6 +17,7 @@ import android.provider.DocumentsContract
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.util.Log
+import androidx.core.content.ContextCompat
 
 import androidx.work.*
 import com.silentsave.silentsave.callrecorder.CallRecorderAccessibilityService
@@ -40,6 +43,9 @@ class MainActivity : FlutterFragmentActivity() {
         @Volatile
         private var activeMethodChannel: MethodChannel? = null
 
+        @Volatile
+        var isActivityResumed: Boolean = false
+
         private val mainLooperHandler = android.os.Handler(android.os.Looper.getMainLooper())
         private var pendingNotifyRunnable: Runnable? = null
         private val notifyLock = Any()
@@ -50,19 +56,36 @@ class MainActivity : FlutterFragmentActivity() {
          * DEBOUNCED: Coalesces burst notifications (e.g. 50 in 3 seconds) into a
          * single UI refresh event every 500ms, completely eliminating MethodChannel flooding
          * and UI thread lockups.
+         *
+         * Works seamlessly across the `:bg` and main processes via package-scoped broadcast.
          */
-        fun notifyFlutterMessageOrMediaUpdated() {
+        fun notifyFlutterMessageOrMediaUpdated(context: Context? = null) {
             synchronized(notifyLock) {
                 if (pendingNotifyRunnable != null) {
                     return // Already scheduled to fire within debounce window
                 }
+                val appCtx = context?.applicationContext
                 val runnable = Runnable {
                     synchronized(notifyLock) {
                         pendingNotifyRunnable = null
                     }
-                    try {
-                        activeMethodChannel?.invokeMethod("onNotificationReceived", mapOf("event" to "db_updated"))
-                    } catch (_: Exception) {}
+                    if (activeMethodChannel != null && isActivityResumed) {
+                        try {
+                            activeMethodChannel?.invokeMethod(
+                                "onNotificationReceived",
+                                mapOf("event" to "db_updated")
+                            )
+                        } catch (_: Exception) {}
+                    }
+                    if (appCtx != null) {
+                        try {
+                            val intent = Intent(BackgroundBridge.ACTION_DB_UPDATED).apply {
+                                setPackage(appCtx.packageName)
+                                putExtra(BackgroundBridge.EXTRA_SENDER_PID, android.os.Process.myPid())
+                            }
+                            appCtx.sendBroadcast(intent)
+                        } catch (_: Exception) {}
+                    }
                 }
                 pendingNotifyRunnable = runnable
                 mainLooperHandler.postDelayed(runnable, 500L)
@@ -156,6 +179,52 @@ class MainActivity : FlutterFragmentActivity() {
     // Platform channel bridge for the Call Recorder module (isolated from notification capture)
     private var callRecorderChannelHandler: com.silentsave.silentsave.callrecorder.CallRecorderChannelHandler? = null
 
+    private var dbUpdateReceiver: BroadcastReceiver? = null
+
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        super.onPause()
+    }
+
+    private fun registerDbUpdateReceiver() {
+        unregisterDbUpdateReceiver()
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                if (intent?.action != BackgroundBridge.ACTION_DB_UPDATED) return
+                val senderPid = intent.getIntExtra(BackgroundBridge.EXTRA_SENDER_PID, -1)
+                if (senderPid == android.os.Process.myPid()) return
+                if (!isActivityResumed) return
+                try {
+                    activeMethodChannel?.invokeMethod(
+                        "onNotificationReceived",
+                        mapOf("event" to "db_updated")
+                    )
+                } catch (_: Exception) {}
+            }
+        }
+        ContextCompat.registerReceiver(
+            this,
+            receiver,
+            IntentFilter(BackgroundBridge.ACTION_DB_UPDATED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        dbUpdateReceiver = receiver
+    }
+
+    private fun unregisterDbUpdateReceiver() {
+        dbUpdateReceiver?.let {
+            try {
+                unregisterReceiver(it)
+            } catch (_: Exception) {}
+        }
+        dbUpdateReceiver = null
+    }
+
     fun forceRebindNls(context: Context) {
         try {
             val componentName = ComponentName(context, NotificationListener::class.java)
@@ -189,6 +258,8 @@ class MainActivity : FlutterFragmentActivity() {
             it.register(flutterEngine)
         }
 
+        registerDbUpdateReceiver()
+
         // Publish launcher long-press stealth capture shortcuts
         StealthShortcutManager.publishDynamicShortcuts(applicationContext)
 
@@ -207,7 +278,7 @@ class MainActivity : FlutterFragmentActivity() {
 
         // Recover from OEM force-stop / One-key clean:
         // If permission is enabled but NLS is disconnected, toggle component state to re-trigger binding
-        if (isNotificationServiceEnabled() && !NotificationListener.isConnected) {
+        if (isNotificationServiceEnabled() && !BackgroundBridge.isNlsConnected(applicationContext)) {
             Log.i(TAG, "NLS disconnected with permission granted -> executing forceRebindNls on startup")
             forceRebindNls(applicationContext)
         }
@@ -225,7 +296,7 @@ class MainActivity : FlutterFragmentActivity() {
                     result.success(granted)
                 }
                 "isNlsConnected" -> {
-                    val connected = NotificationListener.isConnected
+                    val connected = BackgroundBridge.isNlsConnected(applicationContext)
                     if (!connected && isNotificationServiceEnabled()) {
                         forceRebindNls(applicationContext)
                     }
@@ -323,7 +394,7 @@ class MainActivity : FlutterFragmentActivity() {
                 }
 
                 "getSafPermissionStatus" -> {
-                    result.success(MediaWatcherService.hasSafPermission(applicationContext))
+                    result.success(BackgroundBridge.hasSafPermission(applicationContext))
                 }
 
                 // ── Media queue: read and clear media_queue.json ────────────────────
@@ -506,10 +577,7 @@ class MainActivity : FlutterFragmentActivity() {
                     result.success(allDeleted)
                 }
                 "getCaptureStatus" -> {
-                    result.success(mapOf(
-                        "isRecordingVideo" to SilentCaptureService.isRecordingVideo,
-                        "isRecordingAudio" to SilentCaptureService.isRecordingAudio
-                    ))
+                    result.success(BackgroundBridge.getCaptureStatus(applicationContext))
                 }
                 "hasCameraPermission" -> {
                     val granted = androidx.core.content.ContextCompat.checkSelfPermission(
@@ -552,25 +620,22 @@ class MainActivity : FlutterFragmentActivity() {
                 }
                 "triggerStealthTest" -> {
                     val mode = call.argument<String>("mode") ?: StealthTriggerDispatcher.MODE_PHOTO
-                    val ok = StealthTriggerDispatcher.execute(this, mode)
+                    val ok = BackgroundBridge.triggerStealthTest(applicationContext, mode)
                     result.success(ok)
                 }
                 "canGhostReply" -> {
                     val app = call.argument<String>("app") ?: ""
                     val sender = call.argument<String>("sender") ?: ""
-                    var availability = GhostReplyCache.getAvailability(app, sender)
-                    if (availability["available"] != true) {
-                        NotificationListener.refreshGhostReplyCacheFromActive()
-                        availability = GhostReplyCache.getAvailability(app, sender)
-                    }
-                    result.success(availability)
+                    result.success(BackgroundBridge.canGhostReply(applicationContext, app, sender))
                 }
                 "sendGhostReply" -> {
                     val app = call.argument<String>("app") ?: ""
                     val sender = call.argument<String>("sender") ?: ""
                     val message = call.argument<String>("message") ?: ""
-                    val response = GhostReplyCache.sendReply(applicationContext, app, sender, message)
-                    result.success(response)
+                    result.success(BackgroundBridge.sendGhostReply(applicationContext, app, sender, message))
+                }
+                "drainNativeKeywordAlertHits" -> {
+                    result.success(BackgroundBridge.drainKeywordAlertHits(applicationContext))
                 }
                 "showKeywordAlertNotification" -> {
                     showKeywordAlertNotification(
@@ -849,7 +914,15 @@ class MainActivity : FlutterFragmentActivity() {
             val uri = data?.data
             if (resultCode == Activity.RESULT_OK && uri != null) {
                 Log.i(TAG, "SAF grant received: $uri")
-                MediaWatcherService.onSafUriGranted(applicationContext, uri)
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "takePersistableUriPermission warning: ${e.message}")
+                }
+                BackgroundBridge.setSafUri(applicationContext, uri.toString())
                 pendingSafResult?.success(true)
             } else {
                 Log.w(TAG, "SAF picker cancelled or no URI (resultCode=$resultCode)")
@@ -982,6 +1055,7 @@ class MainActivity : FlutterFragmentActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        unregisterDbUpdateReceiver()
         callRecorderChannelHandler?.dispose()
         callRecorderChannelHandler = null
         activeMethodChannel = null

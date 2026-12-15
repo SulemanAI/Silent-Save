@@ -255,18 +255,56 @@ class KeywordAlertService {
         await prefs.reload();
       } catch (_) {}
     }
+
+    final existing = <KeywordAlertHit>[];
     final raw = prefs.getString(prefKeyHits);
-    if (raw == null || raw.trim().isEmpty) return const [];
-    try {
-      final decoded = jsonDecode(raw) as List<dynamic>;
-      return decoded
-          .whereType<Map>()
-          .map(KeywordAlertHit.fromJson)
-          .toList(growable: false);
-    } catch (e) {
-      debugPrint('[KeywordAlertService] Error parsing hits: $e');
-      return const [];
+    if (raw != null && raw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw) as List<dynamic>;
+        existing.addAll(decoded.whereType<Map>().map(KeywordAlertHit.fromJson));
+      } catch (e) {
+        debugPrint('[KeywordAlertService] Error parsing hits: $e');
+      }
     }
+
+    final drained = <KeywordAlertHit>[];
+    try {
+      final drainedRaw = await _channel.invokeMethod<String>(
+        'drainNativeKeywordAlertHits',
+      );
+      if (drainedRaw != null &&
+          drainedRaw.trim().isNotEmpty &&
+          drainedRaw.trim() != '[]') {
+        final decoded = jsonDecode(drainedRaw) as List<dynamic>;
+        drained.addAll(decoded.whereType<Map>().map(KeywordAlertHit.fromJson));
+      }
+    } catch (_) {
+      // MissingPluginException in unit tests or headless environments is safe to ignore.
+    }
+
+    if (drained.isEmpty) {
+      return existing;
+    }
+
+    final merged = <KeywordAlertHit>[];
+    final seen = <String>{};
+    final combined = <KeywordAlertHit>[...drained, ...existing]
+      ..sort((a, b) => b.timestampMs.compareTo(a.timestampMs));
+
+    for (final hit in combined) {
+      final key =
+          '${hit.ruleId}|${hit.sender}|${hit.message}|${hit.timestampMs}';
+      if (seen.add(key)) {
+        merged.add(hit);
+        if (merged.length >= _maxHitsStored) break;
+      }
+    }
+
+    await prefs.setString(
+      prefKeyHits,
+      jsonEncode(merged.map((h) => h.toJson()).toList()),
+    );
+    return merged;
   }
 
   Future<void> clearHits() async {

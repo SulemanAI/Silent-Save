@@ -15,6 +15,7 @@ import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.silentsave.silentsave.CrossProcessFlutterPrefs
 import com.silentsave.silentsave.NotificationListener
 
 /**
@@ -80,9 +81,8 @@ object CallAutoRecordCoordinator {
 
     fun isAutoRecordEnabled(context: Context): Boolean {
         return try {
-            val prefs = context.getSharedPreferences(FLUTTER_PREFS_NAME, Context.MODE_PRIVATE)
             // Default to true since Option 1 automatic call recording is enabled by default
-            prefs.getBoolean(KEY_AUTO_RECORD_ENABLED, true)
+            CrossProcessFlutterPrefs.getBoolean(context, KEY_AUTO_RECORD_ENABLED, true)
         } catch (_: Exception) {
             true
         }
@@ -90,8 +90,7 @@ object CallAutoRecordCoordinator {
 
     fun getPreferredAudioSource(context: Context): AudioSourceOption {
         return try {
-            val prefs = context.getSharedPreferences(FLUTTER_PREFS_NAME, Context.MODE_PRIVATE)
-            val raw = prefs.getString(KEY_AUDIO_SOURCE, null)
+            val raw = CrossProcessFlutterPrefs.getString(context, KEY_AUDIO_SOURCE, null)
             if (raw.isNullOrBlank()) {
                 AudioSourceOption.VOICE_RECOGNITION
             } else {

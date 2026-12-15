@@ -8,6 +8,7 @@ import '../call_recorder/repositories/call_recording_repository.dart';
 import '../models/message_model.dart';
 import '../utils/text_sanitizer.dart';
 import '../utils/timestamp_matcher.dart';
+import '../widgets/video_thumbnail_widget.dart';
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
@@ -91,9 +92,13 @@ class NotificationService with WidgetsBindingObserver {
           debugPrint('[NotificationService] onTrimMemory received -> clearing volatile image caches');
           PaintingBinding.instance.imageCache.clear();
           PaintingBinding.instance.imageCache.clearLiveImages();
+          VideoThumbnailWidget.clearCache();
           return;
         } else if (call.method == 'onNotificationReceived') {
           if (call.arguments is Map && call.arguments['event'] == 'db_updated') {
+            if (!_appInForeground) {
+              return;
+            }
             debugPrint('[NotificationService] db_updated received -> instant UI refresh');
             newMessageNotifier.value++;
             _checkForNewMedia();
@@ -133,8 +138,10 @@ class NotificationService with WidgetsBindingObserver {
       _startPollTimer();
     } else if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
       _appInForeground = false;
-      // Drop live image references when backgrounded to prevent memory pressure kills
+      // Drop image and video thumbnail caches when backgrounded to prevent memory pressure kills
+      PaintingBinding.instance.imageCache.clear();
       PaintingBinding.instance.imageCache.clearLiveImages();
+      VideoThumbnailWidget.clearCache();
       // Stop the poll timer when app is in background — native side handles capture
       _stopPollTimer();
     }

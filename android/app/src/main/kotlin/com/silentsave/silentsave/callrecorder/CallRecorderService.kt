@@ -18,19 +18,25 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.silentsave.silentsave.BackgroundBridge
 import com.silentsave.silentsave.MainActivity
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
 
 /**
- * In-process event broadcaster connecting [CallRecorderService] to [CallRecorderChannelHandler]
- * (and therefore Flutter's `EventChannel("com.silentsave/call_recorder_events")`).
+ * In-process and cross-process event broadcaster connecting [CallRecorderService] (`:bg`)
+ * to [CallRecorderChannelHandler] (main Flutter UI process) and therefore Flutter's
+ * `EventChannel("com.silentsave/call_recorder_events")`.
  * Retains [latestEvent] so reconnecting Flutter UI gets an immediate state snapshot.
  */
 object CallRecorderEventBus {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<(RecorderEvent) -> Unit>()
+
+    @Volatile
+    var appContext: Context? = null
 
     @Volatile
     var latestEvent: RecorderEvent = RecorderEvent(state = RecorderState.IDLE)
@@ -45,6 +51,17 @@ object CallRecorderEventBus {
                 } catch (_: Exception) {}
             }
         }
+        val ctx = appContext
+        if (ctx != null) {
+            try {
+                val intent = Intent(BackgroundBridge.ACTION_CALL_RECORDER_EVENT).apply {
+                    setPackage(ctx.packageName)
+                    putExtra(BackgroundBridge.EXTRA_SENDER_PID, android.os.Process.myPid())
+                    putExtra(BackgroundBridge.EXTRA_PAYLOAD_JSON, eventToJsonString(event))
+                }
+                ctx.sendBroadcast(intent)
+            } catch (_: Exception) {}
+        }
     }
 
     fun addListener(listener: (RecorderEvent) -> Unit) {
@@ -53,6 +70,85 @@ object CallRecorderEventBus {
 
     fun removeListener(listener: (RecorderEvent) -> Unit) {
         listeners.remove(listener)
+    }
+
+    fun eventToJsonString(event: RecorderEvent): String {
+        val obj = JSONObject()
+        obj.put("state", event.state.wireValue)
+        obj.put("mode", event.mode?.wireValue ?: JSONObject.NULL)
+        obj.put("audioSource", event.audioSource?.wireValue ?: JSONObject.NULL)
+        obj.put("elapsedMs", event.elapsedMs)
+        obj.put("fileName", event.fileName ?: JSONObject.NULL)
+        obj.put("errorCode", event.errorCode ?: JSONObject.NULL)
+        obj.put("errorMessage", event.errorMessage ?: JSONObject.NULL)
+        obj.put("warningMessage", event.warningMessage ?: JSONObject.NULL)
+
+        val rec = event.recording
+        if (rec != null) {
+            val recObj = JSONObject()
+            recObj.put("id", rec.id)
+            recObj.put("mediaStoreId", rec.mediaStoreId ?: JSONObject.NULL)
+            recObj.put("mediaUri", rec.mediaUri)
+            recObj.put("filePath", rec.filePath ?: JSONObject.NULL)
+            recObj.put("displayName", rec.displayName)
+            recObj.put("mode", rec.mode.wireValue)
+            recObj.put("audioSource", rec.audioSource.wireValue)
+            recObj.put("mimeType", rec.mimeType)
+            recObj.put("durationMs", rec.durationMs)
+            recObj.put("sizeBytes", rec.sizeBytes)
+            recObj.put("createdAtMs", rec.createdAtMs)
+            recObj.put("isPartial", rec.isPartial)
+            recObj.put("backupSynced", rec.backupSynced)
+            recObj.put("note", rec.note ?: JSONObject.NULL)
+            recObj.put("isTrashed", rec.isTrashed)
+            recObj.put("trashedAtMs", rec.trashedAtMs ?: JSONObject.NULL)
+            obj.put("recording", recObj)
+        } else {
+            obj.put("recording", JSONObject.NULL)
+        }
+        return obj.toString()
+    }
+
+    fun parseEventMapFromJson(json: String): Map<String, Any?>? {
+        return try {
+            val obj = JSONObject(json)
+            val recMap: Map<String, Any?>? = if (!obj.isNull("recording")) {
+                val r = obj.getJSONObject("recording")
+                mapOf(
+                    "id" to r.optLong("id", 0L),
+                    "mediaStoreId" to if (r.isNull("mediaStoreId")) null else r.optLong("mediaStoreId"),
+                    "mediaUri" to r.optString("mediaUri", ""),
+                    "filePath" to if (r.isNull("filePath")) null else r.optString("filePath"),
+                    "displayName" to r.optString("displayName", ""),
+                    "mode" to r.optString("mode", RecordingMode.VOICE.wireValue),
+                    "audioSource" to r.optString("audioSource", AudioSourceOption.MIC.wireValue),
+                    "mimeType" to r.optString("mimeType", "audio/mp4"),
+                    "durationMs" to r.optLong("durationMs", 0L),
+                    "sizeBytes" to r.optLong("sizeBytes", 0L),
+                    "createdAtMs" to r.optLong("createdAtMs", 0L),
+                    "isPartial" to r.optBoolean("isPartial", false),
+                    "backupSynced" to r.optBoolean("backupSynced", false),
+                    "note" to if (r.isNull("note")) null else r.optString("note"),
+                    "isTrashed" to r.optBoolean("isTrashed", false),
+                    "trashedAtMs" to if (r.isNull("trashedAtMs")) null else r.optLong("trashedAtMs")
+                )
+            } else {
+                null
+            }
+            mapOf(
+                "state" to obj.optString("state", RecorderState.IDLE.wireValue),
+                "mode" to if (obj.isNull("mode")) null else obj.optString("mode"),
+                "audioSource" to if (obj.isNull("audioSource")) null else obj.optString("audioSource"),
+                "elapsedMs" to obj.optLong("elapsedMs", 0L),
+                "fileName" to if (obj.isNull("fileName")) null else obj.optString("fileName"),
+                "recording" to recMap,
+                "errorCode" to if (obj.isNull("errorCode")) null else obj.optString("errorCode"),
+                "errorMessage" to if (obj.isNull("errorMessage")) null else obj.optString("errorMessage"),
+                "warningMessage" to if (obj.isNull("warningMessage")) null else obj.optString("warningMessage")
+            )
+        } catch (_: Exception) {
+            null
+        }
     }
 }
 
@@ -240,6 +336,7 @@ class CallRecorderService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        CallRecorderEventBus.appContext = applicationContext
         repository = CallRecordingRepository.getInstance(applicationContext)
         createNotificationChannel()
     }

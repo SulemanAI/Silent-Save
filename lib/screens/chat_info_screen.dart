@@ -1307,6 +1307,7 @@ class _ChatInfoScreenState extends State<ChatInfoScreen> {
                           : Image.file(
                               File(msg.mediaPath!),
                               fit: BoxFit.cover,
+                              cacheWidth: 360,
                               errorBuilder: (c, e, s) => Container(
                                 color: Colors.grey.shade900,
                                 child: const Icon(Icons.broken_image, color: Colors.white54),

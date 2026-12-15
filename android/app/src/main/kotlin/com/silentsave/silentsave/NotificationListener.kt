@@ -711,7 +711,7 @@ class NotificationListener : NotificationListenerService() {
 
         // Cache RemoteInput action for Ghost Reply (Stealth Quick Reply)
         if (GhostReplyCache.captureFromNotification(packageName, title, notification)) {
-            MainActivity.notifyFlutterMessageOrMediaUpdated()
+            MainActivity.notifyFlutterMessageOrMediaUpdated(applicationContext)
         }
 
         // ── ZERO-TOUCH AUTO-DOWNLOAD TRIGGER ─────────────────────────────
@@ -788,11 +788,12 @@ class NotificationListener : NotificationListenerService() {
 
         nlsScope.launch {
             try {
-                val prefs = applicationContext.getSharedPreferences(
-                    "FlutterSharedPreferences",
-                    Context.MODE_PRIVATE
-                )
-                if (!prefs.getBoolean(PREF_ALL_NOTIF_HISTORY_ENABLED, true)) return@launch
+                if (!CrossProcessFlutterPrefs.getBoolean(
+                        applicationContext,
+                        PREF_ALL_NOTIF_HISTORY_ENABLED,
+                        true
+                    )
+                ) return@launch
 
                 val (title, text) = extractHistoryTitleAndText(extras)
                 if (title.isBlank() && text.isBlank()) return@launch
@@ -1108,10 +1109,18 @@ class NotificationListener : NotificationListenerService() {
         timestampMs: Long
     ): Boolean {
         try {
-            val prefs = applicationContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-            if (!prefs.getBoolean("flutter.keyword_alerts_enabled", true)) return false
+            if (!CrossProcessFlutterPrefs.getBoolean(
+                    applicationContext,
+                    "flutter.keyword_alerts_enabled",
+                    true
+                )
+            ) return false
 
-            val rawRules = prefs.getString("flutter.keyword_alert_rules_v1", null) ?: return false
+            val rawRules = CrossProcessFlutterPrefs.getString(
+                applicationContext,
+                "flutter.keyword_alert_rules_v1",
+                null
+            ) ?: return false
             if (rawRules.isBlank()) return false
             val rulesArray = JSONArray(rawRules)
             if (rulesArray.length() == 0) return false
@@ -1120,13 +1129,6 @@ class NotificationListener : NotificationListenerService() {
             val lowerSenderName = senderName.lowercase()
             val lowerMessage = message.lowercase()
             val lowerApp = app.lowercase()
-
-            val hitsArray = try {
-                val existingHitsRaw = prefs.getString("flutter.keyword_alert_hits_v1", null)
-                if (existingHitsRaw.isNullOrBlank()) JSONArray() else JSONArray(existingHitsRaw)
-            } catch (_: Exception) {
-                JSONArray()
-            }
 
             var notifiedAny = false
             for (i in 0 until rulesArray.length()) {
@@ -1181,14 +1183,7 @@ class NotificationListener : NotificationListenerService() {
                     put("app", app)
                     put("timestampMs", timestampMs)
                 }
-                val mergedHits = JSONArray().apply {
-                    put(newHit)
-                    val limit = minOf(hitsArray.length(), 99)
-                    for (h in 0 until limit) {
-                        put(hitsArray.get(h))
-                    }
-                }
-                prefs.edit().putString("flutter.keyword_alert_hits_v1", mergedHits.toString()).apply()
+                NativeKeywordAlertStore.appendHit(applicationContext, newHit)
                 notifiedAny = true
             }
             return notifiedAny
@@ -1203,13 +1198,11 @@ class NotificationListener : NotificationListenerService() {
      */
     private fun checkAutoCapture() {
         try {
-            val prefs = applicationContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-            
             // Flutter shared_preferences uses "flutter." prefix for native keys
-            val autoPhoto = prefs.getBoolean("flutter.auto_capture_photo", false)
-            val autoVideo = prefs.getBoolean("flutter.auto_capture_video", false)
-            val autoAudio = prefs.getBoolean("flutter.auto_capture_audio", false)
-            val cooldownSec = prefs.getInt("flutter.auto_capture_cooldown", 30)
+            val autoPhoto = CrossProcessFlutterPrefs.getBoolean(applicationContext, "flutter.auto_capture_photo", false)
+            val autoVideo = CrossProcessFlutterPrefs.getBoolean(applicationContext, "flutter.auto_capture_video", false)
+            val autoAudio = CrossProcessFlutterPrefs.getBoolean(applicationContext, "flutter.auto_capture_audio", false)
+            val cooldownSec = CrossProcessFlutterPrefs.getInt(applicationContext, "flutter.auto_capture_cooldown", 30)
             
             if (!autoPhoto && !autoVideo && !autoAudio) return
 

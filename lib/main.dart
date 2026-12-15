@@ -7,8 +7,8 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   
   // Cap image cache to prevent uncompressed bitmap accumulation from ballooning RSS past OEM thresholds
-  PaintingBinding.instance.imageCache.maximumSizeBytes = 50 * 1024 * 1024; // 50 MB
-  PaintingBinding.instance.imageCache.maximumSize = 100;
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 25 * 1024 * 1024; // 25 MB
+  PaintingBinding.instance.imageCache.maximumSize = 60;
   
   // Initialize services with error handling to prevent app crash on startup
   try {

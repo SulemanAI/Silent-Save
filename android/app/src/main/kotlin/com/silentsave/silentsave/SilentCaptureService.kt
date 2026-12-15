@@ -79,12 +79,8 @@ class SilentCaptureService : Service() {
         @Volatile var isCapturingPhoto = false
             private set
 
-        /** Convenience: start a photo capture */
+        /** Convenience: start a photo capture (service in `:bg` enforces concurrency) */
         fun capturePhoto(context: Context, useFrontCamera: Boolean = false) {
-            if (isCapturingPhoto || isRecordingVideo) {
-                Log.w(TAG, "Skipping photo capture: already capturing (photo=$isCapturingPhoto, video=$isRecordingVideo)")
-                return
-            }
             val intent = Intent(context, SilentCaptureService::class.java).apply {
                 action = ACTION_CAPTURE_PHOTO
                 putExtra(EXTRA_USE_FRONT_CAMERA, useFrontCamera)
@@ -92,14 +88,10 @@ class SilentCaptureService : Service() {
             startServiceSafe(context, intent)
         }
 
-        /** Convenience: start video recording */
+        /** Convenience: start video recording (service in `:bg` enforces concurrency) */
         fun startVideo(context: Context, useFrontCamera: Boolean = false,
                        durationSec: Int = DEFAULT_VIDEO_DURATION_SEC,
                        quality: String = "720p") {
-            if (isCapturingPhoto) {
-                Log.w(TAG, "Skipping video start: photo capture in progress")
-                return
-            }
             val intent = Intent(context, SilentCaptureService::class.java).apply {
                 action = ACTION_START_VIDEO
                 putExtra(EXTRA_USE_FRONT_CAMERA, useFrontCamera)
@@ -253,17 +245,24 @@ class SilentCaptureService : Service() {
 
         Log.i(TAG, "onStartCommand action=$action")
         
-        // Read Flutter SharedPreferences for fallback defaults
-        val prefs = applicationContext.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-        val flutterUseFront = prefs.getBoolean("flutter.capture_use_front_camera", false)
-        val flutterVideoDuration = prefs.getLong("flutter.capture_video_duration", DEFAULT_VIDEO_DURATION_SEC.toLong()).toInt()
-        val flutterAudioDuration = prefs.getLong("flutter.capture_audio_duration", DEFAULT_AUDIO_DURATION_SEC.toLong()).toInt()
-        val flutterVideoQuality = prefs.getString("flutter.capture_video_quality", "720p") ?: "720p"
+        // Read Flutter SharedPreferences cross-process for fallback defaults
+        val flutterUseFront = CrossProcessFlutterPrefs.getBoolean(
+            applicationContext, "flutter.capture_use_front_camera", false
+        )
+        val flutterVideoDuration = CrossProcessFlutterPrefs.getInt(
+            applicationContext, "flutter.capture_video_duration", DEFAULT_VIDEO_DURATION_SEC
+        )
+        val flutterAudioDuration = CrossProcessFlutterPrefs.getInt(
+            applicationContext, "flutter.capture_audio_duration", DEFAULT_AUDIO_DURATION_SEC
+        )
+        val flutterVideoQuality = CrossProcessFlutterPrefs.getString(
+            applicationContext, "flutter.capture_video_quality", "720p"
+        ) ?: "720p"
 
         when (action) {
             ACTION_CAPTURE_PHOTO -> {
-                if (isCapturingPhoto) {
-                    Log.w(TAG, "Already capturing photo, ignoring")
+                if (isCapturingPhoto || isRecordingVideo) {
+                    Log.w(TAG, "Camera busy (photo=$isCapturingPhoto, video=$isRecordingVideo), ignoring photo")
                     return START_NOT_STICKY
                 }
                 val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
